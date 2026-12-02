@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the registry for pending changes
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Persistent=true
+Unit=garlic-registry-sync.service
+
+[Install]
+WantedBy=timers.target

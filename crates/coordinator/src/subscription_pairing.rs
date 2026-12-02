@@ -1,0 +1,146 @@
+use crate::http::{bearer, blocking, Failure, Shared};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use garlic_relay_session::SessionError;
+use ring::signature::{UnparsedPublicKey, ED25519};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+// The device signs the domain followed by its public key (32), a fresh random
+// nonce (32) and expiration in Unix seconds (8, big endian). The QR contains no
+// subscription credential. Its holder must already be signed in to approve it.
+use garlic_relay_data::subscription_pairing::{DOMAIN, BODY, LIFETIME_SECS, PREFIX};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Approval {
+    code: String,
+    name: String,
+}
+
+struct Proof {
+    key: [u8; 32],
+    nonce_hash: [u8; 32],
+    expires: i64,
+}
+
+fn verify(code: &str, prefix: &str, domain: &[u8]) -> Option<Proof> {
+    let encoded = code.strip_prefix(prefix)?;
+    if encoded.len() != 182 {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    if bytes.len() != BODY + 64 {
+        return None;
+    }
+    let key: [u8; 32] = bytes[..32].try_into().ok()?;
+    let message = [domain, &bytes[..BODY]].concat();
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(&message, &bytes[BODY..])
+        .ok()?;
+    Some(Proof {
+        key,
+        nonce_hash: Sha256::digest(&bytes[32..64]).into(),
+        expires: i64::from_be_bytes(bytes[64..72].try_into().ok()?),
+    })
+}
+
+pub(crate) async fn approve(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<Approval>,
+) -> Result<Json<Value>, Failure> {
+    let token = bearer(&headers)?.to_owned();
+    let name = input.name.trim().to_owned();
+    if name.is_empty()
+        || name.len() > 128
+        || name.chars().any(char::is_control)
+        || input.code.len() > 256
+    {
+        return Err(Failure(StatusCode::BAD_REQUEST, "invalid_pairing".into()));
+    }
+    if let Some(remote) = &app.authority {
+        return Ok(Json(
+            remote
+                .request("v1/subscription/pair/approve", &token, Some(json!(input)))
+                .await?,
+        ));
+    }
+    let result = blocking(move || -> Result<_, SessionError> {
+        let (user, _) = app.accounts.user(&token)?;
+        let Some(proof) = verify(&input.code, PREFIX, DOMAIN) else { return Ok(Err((StatusCode::BAD_REQUEST, "invalid_pairing"))); };
+        let Some(path) = std::env::var_os("GARLIC_SUBSCRIPTION_DB") else { return Ok(Err((StatusCode::NOT_FOUND, "subscription_unavailable"))); };
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+        if proof.expires <= now || proof.expires > now + LIFETIME_SECS {
+            return Ok(Err((StatusCode::BAD_REQUEST, "invalid_pairing_expiry")));
+        }
+        let owner: Option<String> = tx.query_row(
+            "SELECT subscription_id FROM account_aliases WHERE legacy_user_id=?1", [user.id.to_string()], |r| r.get(0)).optional()?;
+        let Some(owner) = owner else { return Ok(Err((StatusCode::NOT_FOUND, "subscription_unavailable"))); };
+        tx.execute("DELETE FROM pairing_requests WHERE expires_at<=?1", [now])?;
+        if tx.execute("INSERT INTO pairing_requests(challenge_hash,installation_key,expires_at,consumed_at) VALUES(?1,?2,?3,?4) ON CONFLICT(challenge_hash) DO NOTHING",
+            params![proof.nonce_hash, proof.key, proof.expires, now])? == 0 {
+            return Ok(Err((StatusCode::CONFLICT, "pairing_already_used")));
+        }
+        let existing: Option<(String, Option<i64>)> = tx.query_row(
+            "SELECT subscription_id,revoked_at FROM devices WHERE installation_key=?1", [proof.key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        match existing {
+            Some((group, None)) if group == owner => {},
+            Some(_) => return Ok(Err((StatusCode::CONFLICT, "invalid_device_binding"))),
+            None => {
+                let allowed: bool = tx.query_row("SELECT device_limit IS NULL OR device_limit > (SELECT count(*) FROM devices WHERE subscription_id=?1 AND revoked_at IS NULL) FROM subscriptions WHERE id=?1", [&owner], |r| r.get(0))?;
+                if !allowed { return Ok(Err((StatusCode::CONFLICT, "device_limit_reached"))); }
+                tx.execute("INSERT INTO devices(installation_key,subscription_id,display_name,enrolled_at) VALUES(?1,?2,?3,?4)", params![proof.key, owner, name, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(Ok(()))
+    }).await?;
+    result.map_err(|(status, message)| Failure(status, message.into()))?;
+    Ok(Json(json!({"approved":true})))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeviceRead {
+    proof: String,
+}
+
+pub(crate) async fn device_view(
+    State(app): State<Shared>,
+    Json(input): Json<DeviceRead>,
+) -> Result<Json<Value>, Failure> {
+    let denied = || Failure(StatusCode::UNAUTHORIZED, "invalid_device_proof".into());
+    let proof = verify(&input.proof, "garlic:view:v1:", b"Garlic subscription view v1\0").ok_or_else(denied)?;
+    if let Some(remote) = &app.authority {
+        return Ok(Json(remote.request("v1/subscription/device/view", "", Some(json!(input))).await?));
+    }
+    let view = blocking(move || -> Result<Option<Value>, SessionError> {
+        let Some(path) = std::env::var_os("GARLIC_SUBSCRIPTION_DB") else { return Ok(None); };
+        let path = std::path::Path::new(&path);
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+        if proof.expires <= now || proof.expires > now + LIFETIME_SECS { return Ok(None); }
+        let owner: Option<String> = tx.query_row(
+            "SELECT subscription_id FROM devices WHERE installation_key=?1 AND revoked_at IS NULL",
+            [proof.key], |r| r.get(0)).optional()?;
+        let Some(owner) = owner else { return Ok(None); };
+        tx.execute("DELETE FROM pairing_requests WHERE expires_at<=?1", [now])?;
+        if tx.execute("INSERT INTO pairing_requests(challenge_hash,installation_key,expires_at,consumed_at) VALUES(?1,?2,?3,?4) ON CONFLICT(challenge_hash) DO NOTHING",
+            params![proof.nonce_hash, proof.key, proof.expires, now])? == 0 { return Ok(None); }
+        let view = crate::subscriptions::summary(&tx, path, &owner)?;
+        tx.commit()?;
+        Ok(view)
+    }).await?;
+    view.map(Json).ok_or_else(denied)
+}

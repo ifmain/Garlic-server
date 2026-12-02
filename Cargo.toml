@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/coordinator","crates/relay-session","crates/rollout"]
+exclude = ["common","registry"]
+
+[profile.release]
+panic = "abort"
+strip = "symbols"
