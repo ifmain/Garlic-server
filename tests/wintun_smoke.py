@@ -47,10 +47,18 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
     child=subprocess.Popen([core,"trusttunnel","desktop"],cwd=bins,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
     try:
         replies=queue.Queue()
-        threading.Thread(target=lambda:replies.put(child.stdout.readline()),daemon=True).start()
+        def status_reader():
+            for line in child.stdout:
+                try: state=json.loads(line)
+                except (ValueError,TypeError):
+                    print("adapter setup:",line.strip()[:180],flush=True);continue
+                if isinstance(state,dict) and state.get("state")=="ready":
+                    replies.put(state);return
+            replies.put(None)
+        threading.Thread(target=status_reader,daemon=True).start()
         reply=replies.get(timeout=60)
         if not reply:raise RuntimeError("Adapter failed during setup")
-        assert json.loads(reply)["state"]=="ready"
+        assert reply["state"]=="ready"
         probe(echo.server_address[1])
     finally:
         child.stdin.close()
