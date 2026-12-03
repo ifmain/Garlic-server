@@ -13,6 +13,7 @@ async fn main() -> Result<(), SessionError> {
     }
     match args.next().and_then(|v| v.into_string().ok()).as_deref() {
         Some("coordinator" | "intermediate") if args.len() == 0 => serve(Role::Coordinator).await,
+        Some("trusttunnel") if args.len() == 0 => garlic_coordinator::trusttunnel::listener::serve().await,
         Some("exit") if args.len() == 0 => serve(Role::Storage).await,
         Some("gateway" | "xray-for-garlic") => gateway::run(args).await,
         Some("entry") if args.len() == 0 => serve(Role::Coordinator).await,

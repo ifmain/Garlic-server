@@ -1,3 +1,6 @@
+#[path = "authority_owner.rs"]
+mod authority_owner;
+
 use crate::{
     accounts::AccountsService,
     devices::DeviceStore,
@@ -48,25 +51,34 @@ pub async fn serve(role: Role) -> Result<(), SessionError> {
     } else {
         "GARLIC_DNS_BIND"
     })?;
+    let public = env::var("GARLIC_PUBLIC_URL").or_else(|_| env::var("GARLIC_DNS_URL"))?;
+    let account_source = env::var("GARLIC_ACCOUNT_AUTHORITY")
+        .ok()
+        .filter(|u| !u.is_empty() && u.trim_end_matches('/') != public.trim_end_matches('/'));
+    let require_device = env::var("GARLIC_REQUIRE_DEVICE_LEASE").as_deref() == Ok("1");
+    let standby_role = if role == Role::Storage { "exit" } else { "coordinator" };
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    let owner_guard = tokio::select! {
+        guard = authority_owner::acquire(
+            &state, &account_file, &keys, &public, standby_role, require_device, account_source.is_some(),
+        ) => guard?,
+        _ = &mut shutdown => return Ok(()),
+    };
+    // A standby must not listen or open account storage before it owns the volume.
     let listener = TcpListener::bind(bind).await?;
     let trust_loopback_proxy =
         env::var("GARLIC_TRUST_LOOPBACK_PROXY_PROTOCOL").as_deref() == Ok("1");
-    if role == Role::Storage && !account_file.exists() {
+    if owner_guard.is_some() && role == Role::Storage && !account_file.exists() {
         crate::accounts::operator::initialize(&account_file)?;
     }
     let owner_file = state.with_extension("authority.json");
-    let owner_guard = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(state.with_extension("authority.lock"))?;
-    owner_guard
-        .try_lock()
-        .map_err(|_| "another coordinator already owns this state")?;
     let owner: Authority = files::edit_or_create(
         &owner_file,
         || {
+            if owner_guard.is_none() {
+                return Err("existing authority identity required in standby mode".into());
+            }
             Ok(Authority {
                 owner_id: Uuid::new_v4(),
                 epoch: 0,
@@ -94,10 +106,6 @@ pub async fn serve(role: Role) -> Result<(), SessionError> {
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(tls));
     let devices = DeviceStore::for_accounts(&account_file);
-    let public = env::var("GARLIC_PUBLIC_URL").or_else(|_| env::var("GARLIC_DNS_URL"))?;
-    let account_source = env::var("GARLIC_ACCOUNT_AUTHORITY")
-        .ok()
-        .filter(|u| !u.is_empty() && u.trim_end_matches('/') != public.trim_end_matches('/'));
     let authority = account_source
         .as_deref()
         .map(|origin| {
@@ -123,7 +131,7 @@ pub async fn serve(role: Role) -> Result<(), SessionError> {
         hub: Default::default(),
         accounts: AccountsService::new(account_file, keys.clone(), owner),
         devices,
-        require_device: env::var("GARLIC_REQUIRE_DEVICE_LEASE").as_deref() == Ok("1"),
+        require_device,
     });
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let network_source = env::var("GARLIC_NETWORK_UPSTREAM")
@@ -233,6 +241,10 @@ pub async fn serve(role: Role) -> Result<(), SessionError> {
             }
         });
     }
+    let tt_app = app.clone();
+    let tt_slots = Arc::new(tokio::sync::Semaphore::new(1024));
+    let tt_fixture = env::var("GARLIC_DEV_MODE").as_deref()==Ok("1") && env::var("GARLIC_DEV_ALLOW_PRIVATE_PROXY_TARGETS").as_deref()==Ok("1");
+    let http_reserve_fixture = tt_fixture && listener.local_addr()?.ip().is_loopback();
     let routes = http::routes()
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
@@ -248,8 +260,6 @@ pub async fn serve(role: Role) -> Result<(), SessionError> {
         },
         listener.local_addr()?
     );
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
     loop {
         let (mut stream, socket_peer) = tokio::select! {
             result=listener.accept()=>result?,
@@ -257,6 +267,8 @@ pub async fn serve(role: Role) -> Result<(), SessionError> {
         };
         let acceptor = acceptor.clone();
         let routes = routes.clone();
+        let tt_app=tt_app.clone();
+        let tt_slots=tt_slots.clone();
         tokio::spawn(async move {
             let handshake = async {
                 stream.set_nodelay(true)?;
@@ -273,6 +285,18 @@ pub async fn serve(role: Role) -> Result<(), SessionError> {
             let service = TowerToHyperService::new(
                 routes.layer(axum::Extension(axum::extract::ConnectInfo(peer))),
             );
+            let service = hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                let routes = service.clone();
+                let app = tt_app.clone();
+                let slots = tt_slots.clone();
+                async move {
+                    if crate::http_reserve::matches(&request) {
+                        Ok(crate::http_reserve::connect(request, app, http_reserve_fixture).await)
+                    } else if role == Role::Storage && request.method()==hyper::Method::CONNECT {
+                        Ok(crate::trusttunnel::connect(request,crate::trusttunnel::Access::Local(app),slots,tt_fixture).await)
+                    } else { hyper::service::Service::call(&routes,request).await }
+                }
+            });
             let _ = Builder::new(TokioExecutor::new())
                 .serve_connection_with_upgrades(TokioIo::new(tls), service)
                 .await;

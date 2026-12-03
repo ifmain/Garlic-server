@@ -4,6 +4,8 @@ pub mod devices;
 pub mod exchanges;
 pub mod files;
 pub mod http;
+mod http_reserve;
+mod ssh_reserve;
 pub mod hub;
 mod legacy_panel;
 pub mod network;
@@ -20,3 +22,5 @@ mod subscription_pairing;
 
 #[path = "bin/garlic-xui-legacy/mod.rs"]
 pub mod gateway;
+
+pub mod trusttunnel;

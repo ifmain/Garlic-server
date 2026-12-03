@@ -12,8 +12,10 @@ chrono = {version="0.4",default-features=false,features=["std"]}
 garlic-state = { path = "../../common/crates/state" }
 garlic-relay-data = { path = "../../common/crates/relay-data" }
 garlic-relay-session = { path = "../relay-session" }
+garlic-registry = { path = "../../registry" }
 getrandom = "0.3"
 h2 = "0.4"
+hyper = { version = "1", features = ["server","http2"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 ring = "0.17"
 rusqlite = { version = "0.37", features = ["bundled"] }

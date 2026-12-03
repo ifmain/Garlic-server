@@ -7,12 +7,24 @@
 ```sh
 rustup target add x86_64-unknown-linux-musl
 cargo build --locked --release --target x86_64-unknown-linux-musl -p garlic-coordinator --bin garlic-server --bin garlic-auth
-python3 deploy/linux/package_deb.py target/x86_64-unknown-linux-musl/release
-dpkg-deb --info dist/*.deb
-sudo apt install ./dist/*.deb
+# Set the intended Debian package version before packaging, e.g. 0.9.24-1.
+: "${GARLIC_DEB_VERSION:?set the Debian package version}"
+python3 deploy/linux/package_deb.py target/x86_64-unknown-linux-musl/release \
+  --version "$GARLIC_DEB_VERSION" --revision "$(git rev-parse HEAD)"
+dpkg-deb --info "dist/garlic-server_${GARLIC_DEB_VERSION}_amd64.deb"
+sudo apt install "./dist/garlic-server_${GARLIC_DEB_VERSION}_amd64.deb"
 ```
 
 Пакет устанавливает `garlic-server`, `garlic-auth`, пользовательские юниты systemd и образцы настроек в `/usr/share/doc/garlic-server/examples`. Службы запускает администратор после настройки.
+
+Build and package using the same clean, pinned server checkout. The package
+contains its source revision and hashes of the packaged binaries at
+/usr/share/doc/garlic-server/build-provenance.json. The adjacent
+*.deb.manifest.json also records the package SHA-256 and size. Verify the pair
+before transfer; identical repeats are allowed, but different content requires a
+new version. The hashes bind the supplied binaries, not their compiler history:
+only pass outputs built by the trusted release job from that revision. This
+command does not sign, publish, or upload either file.
 
 ## Своя сеть
 

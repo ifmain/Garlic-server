@@ -74,7 +74,7 @@ def read_exact(sock, size):
     return bytes(result)
 
 
-def verify_proxy(core, folder, upstream_port, echo_port, password, http3=False, host='localhost'):
+def verify_proxy(core, folder, upstream_port, echo_port, password, http3=False, host='localhost', username='fixture', packet_test=None):
     port = free_port()
     local = ("127.0.0.1", port)
     env = dict(os.environ, GARLIC_TRUSTTUNNEL_CA_CERT=str(folder / "ca.pem"))
@@ -82,12 +82,16 @@ def verify_proxy(core, folder, upstream_port, echo_port, password, http3=False, 
                            "--bind", f"127.0.0.1:{port}", "--credentials-stdin"],
                           stdin=subprocess.PIPE, env=env) as process:
         try:
-            process.stdin.write(json.dumps({"username":"fixture", "password":password}).encode())
+            process.stdin.write(json.dumps({"username":username, "password":password}).encode())
             process.stdin.close()
             def ready():
                 with socket.create_connection(local, .4):
                     return True
             wait(ready)
+            if packet_test:
+                subprocess.run([packet_test,"--ignored","--exact","tunnel::packet_tests::trusttunnel_packet_path"],
+                               env=dict(env,GARLIC_TEST_PROXY=f"127.0.0.1:{port}",GARLIC_TEST_ECHO_PORT=str(echo_port)),
+                               timeout=25,check=True)
             with socket.create_connection(local, 10) as http, socket.create_connection(local, 10) as socks:
                 target = f"127.0.0.1:{echo_port}"
                 http.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())

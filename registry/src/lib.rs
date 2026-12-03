@@ -1,4 +1,5 @@
 pub use garlic_snapshot_wire::snapshot;
+pub mod managed_ssh;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -128,3 +129,4 @@ mod tests {
 }
 pub mod export;
 pub mod recovery;
+pub mod http_reserve;
