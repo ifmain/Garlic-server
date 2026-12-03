@@ -44,7 +44,8 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
     subprocess.run([core,"set-key","--key-stdin",origin],cwd=bins,env=env,input=session["token"],text=True,check=True,stdout=subprocess.DEVNULL)
     echo=stack.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1",0),Echo))
     threading.Thread(target=echo.serve_forever,daemon=True).start();stack.callback(echo.shutdown)
-    child=subprocess.Popen([core,"trusttunnel","desktop"],cwd=bins,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    cmd = [core,"trusttunnel","desktop"] if sys.argv[2]=="trust" else [core,"garlic-desktop","system","auto"]
+    child=subprocess.Popen(cmd,cwd=bins,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
     try:
         replies=queue.Queue()
         def status_reader():
