@@ -1,4 +1,4 @@
-﻿# Linux-сервер
+# Linux-сервер
 
 ## Сборка пакета для Debian и Ubuntu (amd64)
 
@@ -35,10 +35,12 @@ command does not sign, publish, or upload either file.
 
 Для подписанных модулей издатель может встроить открытый Ed25519-ключ в свою клиентскую сборку через `GARLIC_PUBLISHER_KEY_B64` при вызове Cargo (32 байта в стандартном Base64). Без него клиент работает со встроенными протоколами; для отдельной сети также поддерживается локальный публичный ключ. Подробнее в [описании формата](../../docs/protocol-module.md).
 
-## Первый администратор
+## Выход TrustTunnel
 
 Для роли выхода TrustTunnel скопируйте `/usr/share/doc/garlic-server/examples/trusttunnel.env.example` в `~/.config/garlic/trusttunnel.env`. Укажите HTTPS-адрес службы авторизации, её доверенный CA и пути к сертификату и ключу выхода. После настройки запустите `systemctl --user enable --now garlic-trusttunnel.service`. Значение `GARLIC_TRUSTTUNNEL_BIND` определяет адрес и порт прослушивания.
 
+
+## Первый администратор
 
 На новой входной ноде, под её служебным пользователем и после создания каталогов, используйте пути из своего `entry.env`. Пример для Bash:
 
