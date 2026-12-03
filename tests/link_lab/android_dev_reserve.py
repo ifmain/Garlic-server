@@ -82,7 +82,10 @@ def verify(work, port, session, audience, echo_port, api):
         shell("appops","set",pkg,"ACTIVATE_VPN","allow")
         shell("am","start","-W","-n",pkg+"/org.garlic.mobile.GarlicActivity")
         with contextlib.closing(sqlite3.connect(work/"registry.db")) as db:
-            model = "Garlic для Android"
+            model = shell("getprop", "ro.product.model").strip()
+            brand = shell("getprop", "ro.product.manufacturer").strip()
+            if brand and brand.lower() != "unknown" and not model.lower().startswith(brand.lower()):
+                model = f"{brand} {model}"
             device=until(lambda: db.execute("SELECT installation_key FROM devices WHERE display_name=?", (model,)).fetchone(),"Android did not enroll with its model name")
             db.execute("INSERT INTO http_reserve_access VALUES (?,?)",(device[0], audience))
             db.commit()
