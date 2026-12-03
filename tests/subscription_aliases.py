@@ -137,7 +137,7 @@ def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
             response = request("/v1/subscription/pair/approve", {"code":codes[0], "name":"QR screen"}, keys[1])
             assert response == {"approved":True}
             devices = request(path, token=keys[1])["devices"]
-            paired = next(d for d in devices if d["name"] == "QR screen")
+            paired = next(d for d in devices if d["name"] == "Garlic для Windows" and d["id"] not in {old["id"] for old in a["devices"]})
             request("/v1/subscription/device/revoke", {"device_id":paired["id"]}, keys[1])
 
         request("/v1/auth/users", {"action":"disable","username":"first"},admin)
@@ -220,7 +220,7 @@ def verify_pairing(request, core, folder, env, keys, database):
     assert approve(code_for("installation-A"), keys[2])[0] == 409
     assert approve(code_for("installation-A"), keys[1])[0] == 200
     view = request("/v1/subscription/me", token=keys[1])
-    assert len(view["devices"]) == 1 and view["devices"][0]["name"] == "new phone"
+    assert len(view["devices"]) == 1 and view["devices"][0]["name"] == "Garlic для Windows"
 
     with contextlib.closing(sqlite3.connect(database)) as db, db:
         db.execute("UPDATE subscriptions SET device_limit=2 WHERE id=?",("1"*32,))

@@ -88,7 +88,7 @@ pub fn approve_pairing(
             tx.execute(
                 "INSERT INTO devices(installation_key,subscription_id,display_name,enrolled_at)
                     VALUES (?1,?2,?3,?4)",
-                params![key, subscription_id, device_name, time],
+                params![key, subscription_id, "Garlic Legacy", time],
             )?;
         }
     }
@@ -111,7 +111,13 @@ mod tests {
         db.execute("INSERT INTO subscriptions VALUES ('s','Group',1)", [])
             .unwrap();
         let first = begin_pairing(&db, &[1; 32]).unwrap();
-        approve_pairing(&mut db, "s", &first, "Phone").unwrap();
+        approve_pairing(&mut db, "s", &first, "Garlic Legacy").unwrap();
+        for name in ["Phone", "Garlic Legacy", "Another name"] {
+            let fresh = begin_pairing(&db, &[1; 32]).unwrap();
+            approve_pairing(&mut db, "s", &fresh, name).unwrap();
+            let stored: String = db.query_row("SELECT display_name FROM devices", [], |r| r.get(0)).unwrap();
+            assert_eq!(stored, "Garlic Legacy");
+        }
         assert!(matches!(
             approve_pairing(&mut db, "s", &first, "Phone"),
             Err(Error::InvalidChallenge)

@@ -26,6 +26,7 @@ pub(crate) struct Approval {
 
 struct Proof {
     key: [u8; 32],
+    platform_name: Option<&'static str>,
     nonce_hash: [u8; 32],
     expires: i64,
 }
@@ -46,6 +47,11 @@ fn verify(code: &str, prefix: &str, domain: &[u8]) -> Option<Proof> {
         .ok()?;
     Some(Proof {
         key,
+        platform_name: match &bytes[32..44] {
+            b"GarlicOS:and" => Some("Garlic для Android"),
+            b"GarlicOS:win" => Some("Garlic для Windows"),
+            _ => None,
+        },
         nonce_hash: Sha256::digest(&bytes[32..64]).into(),
         expires: i64::from_be_bytes(bytes[64..72].try_into().ok()?),
     })
@@ -94,12 +100,19 @@ pub(crate) async fn approve(
         let existing: Option<(String, Option<i64>)> = tx.query_row(
             "SELECT subscription_id,revoked_at FROM devices WHERE installation_key=?1", [proof.key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         match existing {
-            Some((group, None)) if group == owner => {},
+            Some((group, None)) if group == owner => {
+                tx.execute(
+                    "UPDATE devices SET display_name=?1 WHERE installation_key=?2
+                     AND subscription_id=?3 AND revoked_at IS NULL
+                     AND ?1 IS NOT NULL AND display_name<>?1",
+                    params![proof.platform_name, proof.key, owner],
+                )?;
+            }
             Some(_) => return Ok(Err((StatusCode::CONFLICT, "invalid_device_binding"))),
             None => {
                 let allowed: bool = tx.query_row("SELECT device_limit IS NULL OR device_limit > (SELECT count(*) FROM devices WHERE subscription_id=?1 AND revoked_at IS NULL) FROM subscriptions WHERE id=?1", [&owner], |r| r.get(0))?;
                 if !allowed { return Ok(Err((StatusCode::CONFLICT, "device_limit_reached"))); }
-                tx.execute("INSERT INTO devices(installation_key,subscription_id,display_name,enrolled_at) VALUES(?1,?2,?3,?4)", params![proof.key, owner, name, now])?;
+                tx.execute("INSERT INTO devices(installation_key,subscription_id,display_name,enrolled_at) VALUES(?1,?2,?3,?4)", params![proof.key, owner, proof.platform_name.unwrap_or("Garlic Legacy"), now])?;
             }
         }
         tx.commit()?;
@@ -138,6 +151,9 @@ pub(crate) async fn device_view(
         tx.execute("DELETE FROM pairing_requests WHERE expires_at<=?1", [now])?;
         if tx.execute("INSERT INTO pairing_requests(challenge_hash,installation_key,expires_at,consumed_at) VALUES(?1,?2,?3,?4) ON CONFLICT(challenge_hash) DO NOTHING",
             params![proof.nonce_hash, proof.key, proof.expires, now])? == 0 { return Ok(None); }
+        if let Some(name) = proof.platform_name {
+            tx.execute("UPDATE devices SET display_name=?1 WHERE installation_key=?2 AND display_name<>?1", params![name, proof.key])?;
+        }
         let view = crate::subscriptions::summary(&tx, path, &owner)?;
         tx.commit()?;
         Ok(view)

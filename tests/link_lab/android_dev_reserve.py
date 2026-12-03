@@ -82,7 +82,8 @@ def verify(work, port, session, audience, echo_port, api):
         shell("appops","set",pkg,"ACTIVATE_VPN","allow")
         shell("am","start","-W","-n",pkg+"/org.garlic.mobile.GarlicActivity")
         with contextlib.closing(sqlite3.connect(work/"registry.db")) as db:
-            device=until(lambda: db.execute("SELECT installation_key FROM devices WHERE display_name='Garlic Legacy'").fetchone(),"Android did not enroll")
+            model = "Garlic для Android"
+            device=until(lambda: db.execute("SELECT installation_key FROM devices WHERE display_name=?", (model,)).fetchone(),"Android did not enroll with its model name")
             db.execute("INSERT INTO http_reserve_access VALUES (?,?)",(device[0], audience))
             db.commit()
         # Disable the primary after enrollment, leaving just the approved reserve.
