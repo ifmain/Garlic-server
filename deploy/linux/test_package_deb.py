@@ -94,6 +94,10 @@ class ReleasePackaging(unittest.TestCase):
                 self.assertIn("./usr/share/doc/garlic-server/examples/" + name, data.getnames())
             self.assertIn("./usr/lib/systemd/user/garlic-stunnel@.service", data.getnames())
             embedded = json.load(data.extractfile("./usr/share/doc/garlic-server/build-provenance.json"))
+            for name in data.getnames():
+                if name.startswith("./usr/share/doc/garlic-server/"):
+                    self.assertEqual(data.extractfile(name).read(),
+                                     data.extractfile(name.replace("/share/doc/", "/share/", 1)).read())
             self.assertEqual(embedded, {k: v for k, v in manifest.items() if k != "artifact"})
         if shutil.which("dpkg-deb"):
             artifact = self.root / manifest["artifact"]["file"]

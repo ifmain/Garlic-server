@@ -74,7 +74,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("--templates", type=Path,
-                        default=Path(__file__).resolve().parents[2] / "deploy/linux",
                         help="Directory containing the installed or source configuration templates")
     args = parser.parse_args()
-    main(args.binary, args.templates)
+    main(args.binary, args.templates or Path(__file__).resolve().parents[2] / "deploy/linux")

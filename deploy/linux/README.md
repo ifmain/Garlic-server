@@ -15,11 +15,11 @@ dpkg-deb --info "dist/garlic-server_${GARLIC_DEB_VERSION}_amd64.deb"
 sudo apt install "./dist/garlic-server_${GARLIC_DEB_VERSION}_amd64.deb"
 ```
 
-Пакет устанавливает `garlic-server`, `garlic-auth`, пользовательские юниты systemd и образцы настроек в `/usr/share/doc/garlic-server/examples`. Службы запускает администратор после настройки.
+Пакет устанавливает `garlic-server`, `garlic-auth`, пользовательские юниты systemd и образцы настроек в `/usr/share/garlic-server/examples`. Службы запускает администратор после настройки.
 
 Build and package using the same clean, pinned server checkout. The package
 contains its source revision and hashes of the packaged binaries at
-/usr/share/doc/garlic-server/build-provenance.json. The adjacent
+/usr/share/garlic-server/build-provenance.json. The adjacent
 *.deb.manifest.json also records the package SHA-256 and size. Verify the pair
 before transfer; identical repeats are allowed, but different content requires a
 new version. The hashes bind the supplied binaries, not their compiler history:
@@ -37,7 +37,7 @@ command does not sign, publish, or upload either file.
 
 ## Выход TrustTunnel
 
-Для роли выхода TrustTunnel скопируйте `/usr/share/doc/garlic-server/examples/trusttunnel.env.example` в `~/.config/garlic/trusttunnel.env`. Укажите HTTPS-адрес службы авторизации, её доверенный CA и пути к сертификату и ключу выхода. После настройки запустите `systemctl --user enable --now garlic-trusttunnel.service`. Значение `GARLIC_TRUSTTUNNEL_BIND` определяет адрес и порт прослушивания.
+Для роли выхода TrustTunnel скопируйте `/usr/share/garlic-server/examples/trusttunnel.env.example` в `~/.config/garlic/trusttunnel.env`. Укажите HTTPS-адрес службы авторизации, её доверенный CA и пути к сертификату и ключу выхода. После настройки запустите `systemctl --user enable --now garlic-trusttunnel.service`. Значение `GARLIC_TRUSTTUNNEL_BIND` определяет адрес и порт прослушивания.
 
 
 ## Первый администратор

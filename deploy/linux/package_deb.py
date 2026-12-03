@@ -135,6 +135,10 @@ def package(binaries, version, revision, root):
     }
     provenance_bytes = (json.dumps(provenance, indent=2, sort_keys=True) + "\n").encode("utf-8")
     entries.append(("usr/share/doc/garlic-server/build-provenance.json", provenance_bytes, 0o644))
+    # Minimal Debian images may exclude all documentation. Keep operational
+    # inputs available there and preserve the original paths on full installs.
+    entries += [(name.replace("usr/share/doc/", "usr/share/", 1), content, mode)
+                for name, content, mode in entries if name.startswith("usr/share/doc/garlic-server/")]
     control = (f"Package: garlic-server\nVersion: {version}\nArchitecture: amd64\n"
                "Maintainer: Garlic <222815311+ifmain@users.noreply.github.com>\n"
                "Depends: stunnel4\nSection: net\nPriority: optional\nDescription: Garlic server and account administration tools\n")
