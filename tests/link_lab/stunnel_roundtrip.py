@@ -17,7 +17,7 @@ class Echo(socketserver.BaseRequestHandler):
             self.request.sendall(chunk)
 
 
-def main(binary):
+def main(binary, templates):
     with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
         root = Path(work)
         def openssl(*args):
@@ -40,7 +40,7 @@ def main(binary):
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
             config = root/(name+".conf")
-            example = Path(__file__).resolve().parents[2]/"deploy/linux"/f"stunnel-{name}.conf.example"
+            example = templates / f"stunnel-{name}.conf.example"
             content = example.read_text()
             replacements = {"LISTEN_ADDRESS":f"127.0.0.1:{port}", "DESTINATION":f"127.0.0.1:{target}",
                             "CERTIFICATE":str(root/f"{name}.crt"), "PRIVATE_KEY":str(root/f"{name}.key"),
@@ -73,4 +73,8 @@ def main(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
-    main(parser.parse_args().binary)
+    parser.add_argument("--templates", type=Path,
+                        default=Path(__file__).resolve().parents[2] / "deploy/linux",
+                        help="Directory containing the installed or source configuration templates")
+    args = parser.parse_args()
+    main(args.binary, args.templates)
