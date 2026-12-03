@@ -20,7 +20,7 @@ def probe(port):
         data=secrets.token_bytes(8192)
         connection.sendall(data)
         with connection.makefile("rb") as reader:assert reader.read(len(data))==data
-    print("8192 random bytes echoed via Wintun, tun2proxy and authenticated Rust TrustTunnel",flush=True)
+    print("8192 random bytes echoed via Wintun, tun2proxy and authenticated Rust "+sys.argv[2]+"",flush=True)
 with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
     work=Path(tmp);certificates(work,dns_names=["localhost"])
     env=dict(os.environ,GARLIC_STORAGE_BIND="127.0.0.1:9445",GARLIC_PUBLIC_URL=origin,GARLIC_CA_CERT=str(work/"ca.pem"),GARLIC_TLS_CERT=str(work/"cert.pem"),GARLIC_TLS_KEY=str(work/"key.pem"),
@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
     echo=stack.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1",0),Echo))
     threading.Thread(target=echo.serve_forever,daemon=True).start();stack.callback(echo.shutdown)
     cmd = [core,"trusttunnel","desktop"] if sys.argv[2]=="trust" else [core,"garlic-desktop","system","auto"]
-    child=subprocess.Popen(cmd,cwd=bins,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    child=subprocess.Popen(cmd,cwd=bins,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,encoding="utf-8")
     try:
         replies=queue.Queue()
         def status_reader():
