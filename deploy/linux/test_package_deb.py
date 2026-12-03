@@ -94,8 +94,13 @@ class ReleasePackaging(unittest.TestCase):
                 self.assertIn("./usr/share/doc/garlic-server/examples/" + name, data.getnames())
             self.assertIn("./usr/lib/systemd/user/garlic-stunnel@.service", data.getnames())
             embedded = json.load(data.extractfile("./usr/share/doc/garlic-server/build-provenance.json"))
-            for name in data.getnames():
-                if name.startswith("./usr/share/doc/garlic-server/"):
+            for member in data.getmembers():
+                name = member.name
+                if member.isfile():
+                    parent = name.rsplit("/", 1)[0]
+                    self.assertTrue(data.getmember(parent).isdir())
+                    self.assertLess(data.getmember(parent).offset, member.offset)
+                if member.isfile() and name.startswith("./usr/share/doc/garlic-server/"):
                     self.assertEqual(data.extractfile(name).read(),
                                      data.extractfile(name.replace("/share/doc/", "/share/", 1)).read())
             self.assertEqual(embedded, {k: v for k, v in manifest.items() if k != "artifact"})

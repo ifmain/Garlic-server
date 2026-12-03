@@ -6,7 +6,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import struct
 import subprocess
@@ -89,6 +89,13 @@ def archive(entries):
     data = io.BytesIO()
     with gzip.GzipFile(filename="", fileobj=data, mode="wb", mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode="w", format=tarfile.GNU_FORMAT) as tar:
+            directories = {parent for name, _, _ in entries for parent in PurePosixPath(name).parents}
+            for directory in sorted(directories - {PurePosixPath(".")}):
+                info = tarfile.TarInfo("./" + str(directory))
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                info.uname = info.gname = "root"
+                tar.addfile(info)
             for name, content, mode in entries:
                 info = tarfile.TarInfo("./" + name)
                 info.size = len(content)
