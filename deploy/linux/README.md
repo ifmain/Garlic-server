@@ -87,3 +87,10 @@ location = /.well-known/garlic/ca.der {
 ```
 
 First-time users should enter the enrollment host as their initial server. A fresh client that knows only a different gateway needs enrollment available on that gateway's host too. Existing profiles use the DNS entry node in the saved network directory or configured control routes. The enrollment GET carries no account or device token. Redirects are rejected. Once paired, clients keep the CA in the local profile and verify the gateway hostname and certificate on both the API and exchange paths. The CA does not enter the OS trust store. On an unknown issuer the client can fetch the public file again; keep the enrollment HTTPS certificate independently trusted during CA rotation.
+
+
+### Restoring an inter-node Stunnel connection
+
+Install the Garlic Debian package with apt so it resolves the stunnel4 dependency. As the Garlic service user, create ~/.config/garlic/stunnel with mode 0700. Restore the node certificate, private key and trusted CA from the owner's backup. Keep private keys at mode 0600. The archive's examples directory contains stunnel-entry.conf.example and stunnel-exit.conf.example. Use the template for the role on this node and save the rendered configuration as ~/.config/garlic/stunnel/PEER.conf, replacing PEER with the link name.
+
+On the entry side, listen on loopback and set DESTINATION to the peer's TLS listener. On the exit side, bind the designated inter-node address and set DESTINATION to the intended local Garlic service. PEER_DNS_NAME is the DNS subject alternative name on the other node's certificate. Set all file paths to absolute paths. Each peer uses its own key. Once both peer configurations and credentials are restored, run systemctl --user daemon-reload and systemctl --user enable --now garlic-stunnel@PEER.service. Check traffic across the link before returning that node to service.

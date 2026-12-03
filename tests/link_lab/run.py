@@ -1,6 +1,6 @@
 """Garlic two-hop fault lab. All services bind loopback. The phone is a disposable 480x800 AVD."""
 import argparse, asyncio, contextlib, json, os, random, secrets, socket, socketserver, ssl
-import subprocess, sys, tempfile, threading, time, uuid
+import sqlite3, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
 from urllib.request import build_opener,Request,ProxyHandler,HTTPSHandler
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -9,22 +9,28 @@ from link import Link
 
 def origin(port): return f"https://127.0.0.1:{port}"
 
-def start_exit(work,bins,stack):
+def executable(bins, name):
+    return bins / (name + ".exe" if os.name == "nt" else name)
+
+def start_exit(work,bins,stack,dns_names=("localhost",), *, start_server=subprocess.Popen):
     work.mkdir()
-    certificates(work,dns_names=["localhost"])
+    certificates(work,dns_names=dns_names)
     port=free_port()
     env=dict(os.environ,GARLIC_STORAGE_BIND=f"127.0.0.1:{port}",GARLIC_PUBLIC_URL=origin(port),
         GARLIC_CA_CERT=str(work/"ca.pem"),GARLIC_TLS_CERT=str(work/"cert.pem"),GARLIC_TLS_KEY=str(work/"key.pem"),
         GARLIC_NODE_LABEL="lab",GARLIC_NODE_IDENTITY_FILE=str(work/"identity.json"),GARLIC_STORAGE_STATE_FILE=str(work/"state.json"),GARLIC_AUTH_FILE=str(work/"users.json"),
         GARLIC_INFRA_KEYS_FILE=str(work/"keys.json"),GARLIC_DIRECT_ONLY="1",GARLIC_DEV_MODE="1",GARLIC_DEV_ALLOW_PRIVATE_PROXY_TARGETS="1",GARLIC_REQUIRE_DEVICE_LEASE="1")
+    setup_registry = "GARLIC_SUBSCRIPTION_DB" not in env
+    if setup_registry:
+        env["GARLIC_SUBSCRIPTION_DB"] = str(work/"subscriptions.sqlite")
     def cli(*args,secret=None):
-        subprocess.run([bins/"garlic-auth.exe",*args],cwd=work,env=env,input=secret,text=True,stdout=subprocess.DEVNULL,check=True)
+        subprocess.run([executable(bins,"garlic-auth"),*args],cwd=work,env=env,input=secret,text=True,stdout=subprocess.DEVNULL,check=True)
     password=secrets.token_urlsafe(24)
     cli("keys","init",work/"keys.json","lab")
     cli("identity","challenge",work/"identity.json",work/"keys.json","lab")
     cli("users","init",work/"users.json")
     cli("users","add",work/"users.json","lab","--password-stdin",secret=password)
-    proc=subprocess.Popen([bins/"garlic-server.exe","--role","exit"],env=env,cwd=work)
+    proc=start_server([executable(bins,"garlic-server"),"--role","exit"],env=env,cwd=work)
     stack.callback(proc.wait,10);stack.callback(proc.terminate)
     http=build_opener(ProxyHandler({}),HTTPSHandler(context=ssl.create_default_context(cafile=work/"ca.pem")))
     def request(path,body=None,token=None):
@@ -33,6 +39,13 @@ def start_exit(work,bins,stack):
         with http.open(Request(origin(port)+path, data=None if body is None else json.dumps(body).encode(),headers=headers),timeout=5) as res:return json.load(res)
     wait(lambda:request("/v1/auth/info"))
     session=request("/v1/auth/login",{"username":"lab","password":password})["token"]
+    if setup_registry:
+        principal = request("/v1/auth/me", token=session)["principal"]
+        scope = str(uuid.uuid4())
+        with contextlib.closing(sqlite3.connect(env["GARLIC_SUBSCRIPTION_DB"])) as db, db:
+            db.executescript((Path(__file__).resolve().parents[2]/"registry/src/schema.sql").read_text())
+            db.execute("INSERT INTO subscriptions VALUES(?, 'lab', 5)", (scope,))
+            db.execute("INSERT INTO account_aliases VALUES(?, ?, 'lab')", (principal["user_id"], scope))
     return port,session,request
 
 def pc_probe(proxy,echo):
@@ -89,7 +102,9 @@ class Phone:
         while time.monotonic()<end:
             for row in reversed(self.adb("logcat","-d","-t","1500","-s","GarlicTunnelTest:I").splitlines()):
                 if trial+" OK " in row:return int(row.rsplit(" ",1)[1])
-                if trial+" ERROR " in row:return None
+                if trial+" ERROR " in row:
+                    print("Phone probe failed: "+row.split(trial+" ERROR ",1)[1],flush=True)
+                    return None
             time.sleep(.15)
         return None
 
@@ -130,7 +145,14 @@ async def run(args):
                 rows.append(row);print(json.dumps(row),flush=True)
                 return vals
             baseline=await sample("baseline")
-            if None in baseline:raise RuntimeError("baseline failed before fault injection")
+            if None in baseline or args.startup_only:
+                report={"seed":args.seed,"bytes_per_success":8192,"samples":rows,
+                        "forwarded_bytes":{name:link.bytes for name,link in links.items()}}
+                args.report.write_text(json.dumps(report,indent=2))
+                if None in baseline:raise RuntimeError("baseline failed before fault injection")
+                if not all(report["forwarded_bytes"].values()):
+                    raise RuntimeError("one of the two devices bypassed a lab hop")
+                return
             for name in ("pc","phone"):
                 links[name+".access"].delay=(.035,.075)
                 links[name+".transit"].delay=(.055,.095)
@@ -164,6 +186,7 @@ async def run(args):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--startup-only",action="store_true",help="verify the first round trip on both clients without fault injection")
     p.add_argument("--bins",type=Path,required=True);p.add_argument("--adb",type=Path,required=True)
     p.add_argument("--package",default="ru.ifmain.garlic.demo");p.add_argument("--serial",required=True);p.add_argument("--seed",type=int,default=142);p.add_argument("--report",type=Path,required=True)
     asyncio.run(run(p.parse_args()))

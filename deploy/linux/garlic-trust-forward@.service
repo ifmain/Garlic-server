@@ -1,0 +1,6 @@
+[Unit]
+Description=Garlic TrustTunnel ingress to the German exit on port %i
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd s1.cs2u.ru:%i
+NoNewPrivileges=yes

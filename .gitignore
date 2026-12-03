@@ -9,3 +9,4 @@ __pycache__/
 *.pem
 *.pfx
 local.properties
+/registry/target/

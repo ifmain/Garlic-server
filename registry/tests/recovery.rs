@@ -22,6 +22,8 @@ fn recover_committed_wal_and_revocation_without_cloud() {
         INSERT INTO pairing_requests VALUES(zeroblob(32),zeroblob(32),100,95);",
     )
     .unwrap();
+    garlic_registry::maintenance::set(&mut db, "w3.cs2u.ru", true).unwrap();
+    garlic_registry::maintenance::set(&mut db, "T2", true).unwrap();
     let other = Connection::open(source).unwrap();
     other
         .execute_batch(
@@ -46,7 +48,10 @@ fn recover_committed_wal_and_revocation_without_cloud() {
     assert!(!target.exists());
     recovery::restore(&blob, scope, &signer.verifying_key(), &key, &target).unwrap();
     assert!(recovery::restore(&blob, scope, &signer.verifying_key(), &key, &target).is_err());
-    let recovered = Connection::open(target).unwrap();
+    let mut recovered = Connection::open(target).unwrap();
+    assert_eq!(garlic_registry::maintenance::nodes(&recovered).unwrap(), ["t2"]);
+    garlic_registry::maintenance::set(&mut recovered, "194.87.111.169", false).unwrap();
+    assert!(garlic_registry::maintenance::nodes(&recovered).unwrap().is_empty());
     for (sql, expected) in [
         (
             "SELECT count(*) FROM subscriptions WHERE device_limit IS NULL",

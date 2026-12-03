@@ -117,6 +117,13 @@ def package(binaries, version, revision, root):
                         git(root, "show", f"{revision}:deploy/linux/{unit}"), 0o644))
         entries.append(("usr/share/doc/garlic-server/examples/" + example,
                         git(root, "show", f"{revision}:deploy/linux/{example}"), 0o644))
+    for directory, names in (
+        ("usr/lib/systemd/user", ("garlic-stunnel@.service", "garlic-trust-forward@.service",
+                                  "garlic-trust-control.socket", "garlic-trust-data.socket")),
+        ("usr/share/doc/garlic-server/examples", ("stunnel-entry.conf.example", "stunnel-exit.conf.example")),
+    ):
+        for name in names:
+            entries.append((f"{directory}/{name}", git(root, "show", f"{revision}:deploy/linux/{name}"), 0o644))
     provenance = {
         "schema": 1,
         "package": "garlic-server",
@@ -130,7 +137,7 @@ def package(binaries, version, revision, root):
     entries.append(("usr/share/doc/garlic-server/build-provenance.json", provenance_bytes, 0o644))
     control = (f"Package: garlic-server\nVersion: {version}\nArchitecture: amd64\n"
                "Maintainer: Garlic <222815311+ifmain@users.noreply.github.com>\n"
-               "Section: net\nPriority: optional\nDescription: Garlic server and account administration tools\n")
+               "Depends: stunnel4\nSection: net\nPriority: optional\nDescription: Garlic server and account administration tools\n")
     data = io.BytesIO()
     data.write(b"!<arch>\n")
     for name, payload in (

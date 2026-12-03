@@ -5,6 +5,12 @@ never use a glob to select upload files. Include garlic-alpha.apk from the verif
 
 Start with `artifacts` mode: pin the version, Windows SHA-256, canonical Android
 Upgrade SHA-256, Android versionCode and expected signing certificate SHA-256.
+For version 0.9.30 and later, include the SHA-256 of the tested legacy Windows
+installer with `--windows-installer-sha256`. The release check verifies its
+detached signature against the public key bundled with the earlier client.
+Publish both `Garlic-Alpha-Windows-x64.exe` and `Garlic-Alpha-Windows-x64.exe.sig`
+alongside the Windows ZIP so installed 0.9.22 clients can upgrade.
+
 Pass the local SDK `aapt` executable and `apksigner.jar`, plus the local `java`
 executable. Use `--android-preview-sha256` only when intentionally including the
 separate Preview APK; it must have the `.preview` package ID. A Demo APK is

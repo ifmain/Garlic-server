@@ -61,11 +61,20 @@ def verify(tool, schema, folder):
     assert (folder/"registry-backup/registry.sqlite.age").is_file()
     store.fail = False
     assert run(20) == "published"
-    assert set(store.data) == {sub,scope}
+    grant = json.loads((base/"snapshot-downloads.json").read_bytes())[sub]
+    status_key = "s/" + grant["node_status"]["scope"]
+    assert set(store.data) == {sub,scope,status_key}
+    assert (folder/"registry-backup/node-status.age").read_bytes() == store.data[status_key]
     writes = store.puts
     assert run(21) == "current"
     assert run(2800) == "renewed"
-    assert writes == store.puts and store.renewals == 2
+    assert writes == store.puts and store.renewals == 4
+    grants_path = base / "snapshot-downloads.json"
+    old_grants = json.loads(grants_path.read_bytes())
+    del old_grants[sub]["node_status"]
+    grants_path.write_text(json.dumps(old_grants))
+    assert run(2800) == "renewed" and store.puts == writes
+    assert json.loads(grants_path.read_bytes())[sub]["node_status"]["scope"] == status_key[2:]
     before = db.serialize()
     db.execute("UPDATE subscriptions SET device_limit=11")
     db.commit()
@@ -84,10 +93,10 @@ def verify(tool, schema, folder):
     writes = store.puts
     db.execute("UPDATE subscriptions SET device_limit=10")
     db.commit()
-    assert run(2801) == "published" and store.puts == writes+2
+    assert run(2801) == "published" and store.puts == writes+3
     db.execute("DELETE FROM subscriptions")
     db.commit()
-    assert run(2802) == "published" and set(store.data) == {scope}
+    assert run(2802) == "published" and set(store.data) == {scope,status_key}
     assert not (folder/"registry-backup"/sub).exists()
     assert json.loads((base/"snapshot-downloads.json").read_bytes()) == {}
     db.close()

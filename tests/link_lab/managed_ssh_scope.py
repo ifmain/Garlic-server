@@ -65,8 +65,13 @@ def run(tmp):
     fixture = tmp / "generated-keys.json"
     fixture.write_text(json.dumps([before, after, west]))
     env["GARLIC_TEST_SSH_SCOPE_FIXTURE"] = str(fixture)
-    subprocess.run([CLIENT, "managed_ssh_registry_policy_loopback", "--ignored"],
-                   env=env, cwd=tmp, timeout=15, check=True)
+    test = "proxy::connector::managed_ssh_tests::managed_ssh_registry_policy_loopback"
+    result = subprocess.run([CLIENT, "--exact", test, "--ignored", "--format", "pretty"],
+                            env=env, cwd=tmp, timeout=15, check=True, stdout=subprocess.PIPE, text=True)
+    if f"test {test} ... ok" not in result.stdout.splitlines():
+        raise AssertionError("The client binary did not execute the managed SSH policy test")
+    print(result.stdout, end="")
+
 
 
 if __name__ == "__main__":

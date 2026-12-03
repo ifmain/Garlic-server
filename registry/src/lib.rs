@@ -128,5 +128,6 @@ mod tests {
     }
 }
 pub mod export;
+pub mod maintenance;
 pub mod recovery;
 pub mod http_reserve;

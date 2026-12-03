@@ -1,0 +1,10 @@
+[Unit]
+Description=Garlic TrustTunnel data ingress
+
+[Socket]
+ListenStream=0.0.0.0:9445
+Service=garlic-trust-forward@9445.service
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target

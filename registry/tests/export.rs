@@ -51,6 +51,7 @@ fn export_filters_subscriptions_and_excludes_revoked_recipients() {
         .map(|s| export::installation_identity(s).unwrap());
     for revoked in [false, true] {
         if revoked {
+            garlic_registry::maintenance::set(&mut db, "s3", true).unwrap();
             db.execute(
                 "UPDATE devices SET revoked_at=3 WHERE subscription_id=?1",
                 [groups[0].to_string()],
@@ -69,6 +70,8 @@ fn export_filters_subscriptions_and_excludes_revoked_recipients() {
                 )
             };
             let data: Value = serde_json::from_slice(&open(&owner).unwrap()).unwrap();
+            let expected = if revoked { serde_json::json!(["s3"]) } else { serde_json::json!([]) };
+            assert_eq!(data["maintenance_nodes"], expected);
             if object.scope == admin {
                 assert!(identities.iter().all(|key| open(key).is_err()));
                 assert_eq!(data["subscriptions"].as_array().unwrap().len(), 2);

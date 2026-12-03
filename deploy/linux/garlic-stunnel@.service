@@ -1,0 +1,16 @@
+[Unit]
+Description=Garlic inter-node TLS connection (%i)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=%h/.config/garlic/stunnel/%i.conf
+
+[Service]
+WorkingDirectory=%h/.config/garlic/stunnel
+ExecStart=/usr/bin/stunnel4 %h/.config/garlic/stunnel/%i.conf
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

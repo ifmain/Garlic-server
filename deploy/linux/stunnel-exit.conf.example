@@ -1,0 +1,11 @@
+foreground = yes
+pid =
+[garlic]
+client = no
+accept = @LISTEN_ADDRESS@
+connect = @DESTINATION@
+cert = @CERTIFICATE@
+key = @PRIVATE_KEY@
+CAfile = @TRUSTED_CA@
+verifyChain = yes
+checkHost = @PEER_DNS_NAME@

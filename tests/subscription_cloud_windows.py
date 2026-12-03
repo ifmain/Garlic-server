@@ -39,6 +39,9 @@ def run(folder, core, exporter, schema, bucket, gui, screens):
                 state["gets"]+=1
                 state["leaked"] |= self.headers.get("Authorization") is not None
                 data=state["cipher"]
+            elif self.path == "/node-status?fixture=1":
+                state["leaked"] |= self.headers.get("Authorization") is not None
+                data = state["status_cipher"]
             else:
                 self.send_error(404)
                 return
@@ -85,6 +88,16 @@ def run(folder, core, exporter, schema, bucket, gui, screens):
                        "devices":[{"id":installation.hex(),"name":"desktop"}],
                        "snapshot_download":{"url":download_url,"scope":compact,
                                             "publisher":pin,"expires_at":int(time.time())+600}}
+        if not bucket:
+            status_scope = uuid.uuid4().hex
+            def export_status():
+                target = folder/f"node-status-{uuid.uuid4().hex}.age"
+                subprocess.run([exporter,"export-status",path,status_scope,recipient,seed,target],check=True)
+                state["status_cipher"] = target.read_bytes()
+            export_status()
+            state["live"]["snapshot_download"]["node_status"] = {
+                "scope":status_scope,"url":storage+"/node-status?fixture=1",
+                "publisher":pin,"expires_at":int(time.time())+600}
         assert json.loads(cli("subscription","view").stdout)["display_name"]=="shared"
         assert (folder/"client.subscription-download.json").is_file(), "verified grant missing"
         if not bucket:
@@ -100,6 +113,19 @@ def run(folder, core, exporter, schema, bucket, gui, screens):
         calls=state["calls"]
         got=json.loads(cli("subscription","view").stdout)
         assert got["source"]=="object_storage" and got["devices"][0]["id"]==installation.hex()
+        if not bucket:
+            for enabled in (True, False):
+                with contextlib.closing(sqlite3.connect(path)) as db, db:
+                    db.execute("CREATE TABLE IF NOT EXISTS node_maintenance(node TEXT PRIMARY KEY NOT NULL) STRICT")
+                    if enabled:
+                        db.execute("INSERT INTO node_maintenance VALUES('s1')")
+                    else:
+                        db.execute("DELETE FROM node_maintenance WHERE node='s1'")
+                export_status()
+                got = json.loads(cli("subscription","view").stdout)
+                assert got["source"] == "object_storage"
+                assert got["maintenance_nodes"] == (["s1"] if enabled else [])
+            print("PASS packaged Windows client follows separate encrypted maintenance object while authority is offline")
         assert state["calls"]==calls and not state["leaked"]
         if gui:
             screens.mkdir(parents=True,exist_ok=True)

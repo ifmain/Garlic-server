@@ -39,6 +39,24 @@ pub struct Object {
     pub ciphertext: Vec<u8>,
 }
 
+pub fn node_status(
+    db: &mut Connection, scope: Uuid, admin: &x25519::Recipient, signer: &SigningKey,
+) -> Result<Vec<u8>> {
+    let tx = db.transaction()?;
+    let issued: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+    let nodes = crate::maintenance::nodes(&tx)?;
+    let mut recipients = vec![admin.clone()];
+    {
+        let mut stmt = tx.prepare("SELECT lower(hex(installation_key)) FROM devices WHERE revoked_at IS NULL ORDER BY installation_key")?;
+        for id in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            recipients.push(recipient(&id?)?);
+        }
+    }
+    tx.commit()?;
+    let view = serde_json::json!({"kind":"node-status","issued_at":issued,"maintenance_nodes":nodes});
+    snapshot::seal(scope.as_bytes(), &serde_json::to_vec(&view)?, signer, &recipients)
+}
+
 fn read_groups(tx: &Transaction<'_>) -> Result<BTreeMap<Uuid, Group>> {
     let mut groups = BTreeMap::new();
     let mut stmt = tx.prepare("SELECT id, display_name, device_limit FROM subscriptions")?;
@@ -98,13 +116,14 @@ pub fn objects(
     let tx = db.transaction()?;
     let issued: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
     let groups = read_groups(&tx)?;
+    let maintenance = crate::maintenance::nodes(&tx)?;
     tx.commit()?;
     if groups.contains_key(&admin_scope) {
         return Err("administrator scope collides with subscription".into());
     }
     let mut result = Vec::with_capacity(groups.len() + 1);
     let aggregate =
-        serde_json::json!({"issued_at":issued,"subscriptions":groups.values().collect::<Vec<_>>()});
+        serde_json::json!({"issued_at":issued,"maintenance_nodes":maintenance,"subscriptions":groups.values().collect::<Vec<_>>()});
     result.push(Object {
         scope: admin_scope,
         ciphertext: snapshot::seal(
@@ -124,7 +143,7 @@ pub fn objects(
         for device in &active {
             recipients.push(recipient(&device.id)?);
         }
-        let view = serde_json::json!({"issued_at":issued,"id":group.id,"display_name":group.display_name,"device_limit":group.device_limit,"active_devices":active.len(),"devices":active});
+        let view = serde_json::json!({"issued_at":issued,"maintenance_nodes":maintenance,"id":group.id,"display_name":group.display_name,"device_limit":group.device_limit,"active_devices":active.len(),"devices":active});
         result.push(Object {
             scope,
             ciphertext: snapshot::seal(

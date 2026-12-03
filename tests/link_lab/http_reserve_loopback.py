@@ -68,7 +68,7 @@ def certificates(work):
                    .add_extension(ca_aki, critical=False)
                    .add_extension(x509.SubjectKeyIdentifier.from_public_key(leaf.public_key()), critical=False)
                    .add_extension(x509.KeyUsage(True, False, False, False, False, False, False, None, None), critical=True)
-                   .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+                   .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1")), x509.IPAddress(ipaddress.ip_address("192.0.2.5"))]), critical=False)
                    .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
                    .sign(ca, hashes.SHA256()))
     enc = serialization.Encoding.PEM
@@ -269,6 +269,8 @@ def run(work):
         key = (ed25519.Ed25519PrivateKey.from_private_bytes(bytes([31]) * 32)
                if CLIENT_TEST else ed25519.Ed25519PrivateKey.generate())
         public = key.public_key().public_bytes_raw()
+        second_key = ed25519.Ed25519PrivateKey.generate()
+        second_public = second_key.public_key().public_bytes_raw()
         with contextlib.closing(sqlite3.connect(work / "registry.db")) as db:
             db.executescript((ROOT / "registry/src/schema.sql").read_text())
             db.executescript((ROOT / "registry/src/http_reserve.sql").read_text())
@@ -279,7 +281,10 @@ def run(work):
                        "VALUES (?,'fixture_owner','fixture',0)", (public,))
             db.commit()
             assert api("/v1/reserve/http/issue", device_proof(key))[0] == 401
-            db.execute("INSERT INTO http_reserve_access VALUES (?,?)", (public, AUDIENCE))
+            db.execute("INSERT INTO devices(installation_key,subscription_id,display_name,enrolled_at)"
+                       "VALUES (?,'fixture_owner','second device',0)", (second_public,))
+            db.executemany("INSERT INTO http_reserve_access VALUES (?,?)",
+                           [(device, AUDIENCE) for device in (public, second_public)])
             db.commit()
 
         if SSH_CLI:
@@ -293,6 +298,12 @@ def run(work):
         th.start()
         stack.callback(echo.shutdown)
         target = f"127.0.0.1:{echo.server_address[1]}"
+        if os.environ.get("GARLIC_TEST_WINDOWS_DEV_CORE"):
+            from windows_dev_reserve import verify
+            verify(work, port, tokens["fixture_owner"], AUDIENCE, echo.server_address[1], key)
+        if os.environ.get("GARLIC_TEST_ANDROID_ADB"):
+            from android_dev_reserve import verify
+            verify(work, port, tokens["fixture_owner"], AUDIENCE, echo.server_address[1], api)
         if CLIENT_TEST:
             session = tokens["fixture_owner"]
             status, _, claim = api("/v1/auth/device/claim", {"device_id": str(uuid.uuid4())}, session)
@@ -326,6 +337,14 @@ def run(work):
         stream.close()
         assert status == 403
 
+        status, _, sibling = api("/v1/reserve/http/issue", device_proof(second_key))
+        assert status == 200 and sibling["password"] != grant["password"]
+        status, sibling_stream = connect(target, sibling["username"], sibling["password"])
+        stack.enter_context(sibling_stream)
+        assert status == 200
+        sibling_stream.sendall(b"a")
+        assert sibling_stream.recv(1) == b"a"
+
         status, stream = connect(target, grant["username"], grant["password"])
         with stream:
             assert status == 200
@@ -352,6 +371,14 @@ def run(work):
         stream.close()
         assert status == 407
         assert api("/v1/reserve/http/issue", device_proof(key))[0] == 401
+        sibling_stream.sendall(b"b")
+        assert sibling_stream.recv(1) == b"b", "sibling lost its established tunnel"
+        status, reopened = connect(target, sibling["username"], sibling["password"])
+        with reopened:
+            assert status == 200, "sibling could not open another tunnel"
+            reopened.sendall(b"c")
+            assert reopened.recv(1) == b"c"
+        print("PASS: revoking one device preserved the sibling's active connection and fresh CONNECT.")
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="garlic-http-reserve-") as tmp:

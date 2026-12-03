@@ -217,6 +217,33 @@ def check_artifacts(args):
     if file_sha256(legacy_apk) != args.android_upgrade_sha256 or legacy_apk.stat().st_size > 64 * 1024 * 1024:
         raise PreflightError("legacy updater APK exceeds its download limit or differs from upgrade")
     files.append({"kind": "android_legacy_download", "file": legacy_apk.name, "sha256": args.android_upgrade_sha256})
+    installer_digest = getattr(args, "windows_installer_sha256", None)
+    if installer_digest:
+        from base64 import b64decode
+        from xml.etree import ElementTree
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding, rsa
+        name = "Garlic-Alpha-Windows-x64.exe"
+        setup = args.artifacts_dir / name
+        signature = args.artifacts_dir / (name + ".sig")
+        if file_sha256(setup) != installer_digest or setup.stat().st_size > 64 << 20:
+            raise PreflightError("legacy Windows installer size or digest differs")
+        sig_digest = file_sha256(signature)
+        public = ElementTree.parse(Path(__file__).resolve().parents[2] / "common/apps/windows/release-public.xml")
+        def number(field):
+            return int.from_bytes(b64decode(public.findtext(field), validate=True), "big")
+        key = rsa.RSAPublicNumbers(number("Exponent"), number("Modulus")).public_key()
+        try:
+            key.verify(signature.read_bytes(), setup.read_bytes(), padding.PKCS1v15(), hashes.SHA256())
+        except InvalidSignature as exc:
+            raise PreflightError("legacy Windows installer signature rejected") from exc
+        if file_sha256(setup) != installer_digest or file_sha256(signature) != sig_digest:
+            raise PreflightError("legacy Windows installer changed during verification")
+        files.extend([{"kind": "windows_legacy_installer", "file": name, "sha256": installer_digest},
+                      {"kind": "windows_legacy_signature", "file": signature.name, "sha256": sig_digest}])
+    elif getattr(args, "mode", "") == "release" and tuple(map(int,args.version.split("."))) >= (0,9,30):
+        raise PreflightError("missing --windows-installer-sha256 for legacy Windows updates")
     return files
 
 
@@ -227,6 +254,7 @@ def main():
         mode = modes.add_parser(name)
         mode.add_argument("--version", type=release_version, required=True)
         mode.add_argument("--artifacts-dir", type=Path, required=True)
+        mode.add_argument("--windows-installer-sha256", type=sha256_value)
         mode.add_argument("--windows-sha256", type=sha256_value, required=True)
         mode.add_argument("--android-upgrade-sha256", type=sha256_value, required=True)
         mode.add_argument("--android-preview-sha256", type=sha256_value)

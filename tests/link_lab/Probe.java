@@ -13,12 +13,14 @@ public class Probe extends Activity {
         int port=getIntent().getIntExtra("port",0);
         String trial=getIntent().getStringExtra("trial");
         new Thread(() -> {
+            String stage="vpn";
             try {
                 ConnectivityManager cm=getSystemService(ConnectivityManager.class);
                 NetworkCapabilities caps=cm.getNetworkCapabilities(cm.getActiveNetwork());
                 if (caps==null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) throw new IOException("VPN inactive");
                 byte[] query={98,66,1,0,0,1,0,0,0,0,0,0,9,'l','o','c','a','l','h','o','s','t',0,0,1,0,1};
                 InetAddress virtual;
+                stage="dns";
                 try(DatagramSocket udp=new DatagramSocket()){
                     udp.setSoTimeout(3500);
                     udp.send(new DatagramPacket(query,query.length,InetAddress.getByName("1.1.1.1"),53));
@@ -32,15 +34,17 @@ public class Probe extends Activity {
                 }
                 long start=android.os.SystemClock.elapsedRealtime();
                 try(Socket socket=new Socket()){
+                    stage="connect";
                     socket.connect(new InetSocketAddress(virtual,port),3500);socket.setSoTimeout(3500);
                     byte[] data=new byte[8192],reply=new byte[8192];
                     new java.security.SecureRandom().nextBytes(data);
+                    stage="echo";
                     socket.getOutputStream().write(data);
                     new DataInputStream(socket.getInputStream()).readFully(reply);
                     if (!Arrays.equals(data,reply))throw new IOException("payload mismatch");
                 }
                 Log.i("GarlicTunnelTest",trial+" OK "+(android.os.SystemClock.elapsedRealtime()-start));
-            } catch(Exception e){Log.i("GarlicTunnelTest",trial+" ERROR "+e.getClass().getSimpleName());}
+            } catch(Exception e){Log.i("GarlicTunnelTest",trial+" ERROR "+stage+" "+e.getClass().getSimpleName());}
             finally{runOnUiThread(this::finish);}
         }).start();
     }

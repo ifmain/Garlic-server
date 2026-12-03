@@ -16,6 +16,16 @@ struct DownloadGrant {
     publisher: String,
     url: String,
     expires_at: u64,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    node_status: Option<StatusGrant>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct StatusGrant {
+    scope: String,
+    publisher: String,
+    url: String,
+    expires_at: u64,
 }
 
 fn download_grant(path: &Path, subscription: &str) -> Option<DownloadGrant> {
@@ -59,6 +69,7 @@ pub(crate) fn summary(tx: &rusqlite::Transaction<'_>, path: &Path, id: &str) -> 
                 "id": r.get::<_, String>(0)?,
                 "display_name": r.get::<_, String>(1)?,
                 "device_limit": r.get::<_, Option<i64>>(2)?,
+                "manage_servers": false,
             }))
         }
     ).optional()? else { return Ok(None); };
@@ -80,6 +91,7 @@ pub(crate) fn summary(tx: &rusqlite::Transaction<'_>, path: &Path, id: &str) -> 
     };
     summary["active_devices"] = json!(devices.len());
     summary["devices"] = json!(devices);
+    summary["maintenance_nodes"] = json!(garlic_registry::maintenance::nodes(tx)?);
     if let Some(grant) = summary["id"]
         .as_str()
         .and_then(|id| download_grant(path, id))
@@ -102,7 +114,10 @@ pub(crate) async fn me(
     let result = blocking(move || {
         let (user, _) = app.accounts.user(&token)?;
         match std::env::var_os("GARLIC_SUBSCRIPTION_DB") {
-            Some(path) => lookup(Path::new(&path), user.id),
+            Some(path) => Ok(lookup(Path::new(&path), user.id)?.map(|mut view| {
+                view["manage_servers"] = json!(user.role == garlic_relay_data::control::Role::Admin);
+                view
+            })),
             None => Ok(None),
         }
     })
@@ -112,9 +127,54 @@ pub(crate) async fn me(
         .ok_or_else(|| Failure(StatusCode::NOT_FOUND, "subscription_unavailable".into()))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alias_subscription_lookup_reports_maintenance() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("registry.db");
+        let mut db = Connection::open(&path).unwrap();
+        let user = Uuid::new_v4();
+        db.execute_batch(garlic_registry::SCHEMA).unwrap();
+        db.execute("INSERT INTO subscriptions VALUES('group','Test',5)", []).unwrap();
+        db.execute("INSERT INTO account_aliases VALUES(?,'group','Alias')", [user.to_string()]).unwrap();
+        assert_eq!(lookup(&path, user).unwrap().unwrap()["maintenance_nodes"], json!([]));
+        garlic_registry::maintenance::set(&mut db, "w3.cs2u.ru", true).unwrap();
+        assert_eq!(lookup(&path, user).unwrap().unwrap()["maintenance_nodes"], json!(["t2"]));
+        assert!(lookup(&path, Uuid::new_v4()).unwrap().is_none());
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct RevokeDevice {
     device_id: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct MaintenanceChange {
+    node: String,
+    enabled: bool,
+}
+
+pub(crate) async fn set_maintenance(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(change): Json<MaintenanceChange>,
+) -> Result<Json<Value>, Failure> {
+    let token = bearer(&headers)?.to_owned();
+    if let Some(remote) = &app.authority {
+        return Ok(Json(remote.request("v1/infra/maintenance", &token, Some(json!(change))).await?));
+    }
+    let nodes = blocking(move || {
+        app.accounts.require_admin(&token)?;
+        let path = std::env::var_os("GARLIC_SUBSCRIPTION_DB").ok_or("subscription registry unavailable")?;
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        garlic_registry::maintenance::set(&mut db, &change.node, change.enabled)?;
+        garlic_registry::maintenance::nodes(&db)
+    }).await?;
+    Ok(Json(json!({"maintenance_nodes": nodes})))
 }
 
 pub(crate) async fn revoke_device(

@@ -18,6 +18,7 @@ pub mod daemon;
 mod proxy_protocol;
 pub mod updates;
 mod subscriptions;
+mod services;
 mod subscription_pairing;
 
 #[path = "bin/garlic-xui-legacy/mod.rs"]
