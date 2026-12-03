@@ -85,6 +85,17 @@ def running_identity(config, phase):
     kind = "candidate" if phase == "candidate" else "previous"
     return process_identity(main_pid(config["unit"]), config[kind], config[kind + "_sha256"])
 
+def started_identity(config, phase):
+    # Type=simple can report a PID before systemd has exec'd the service.
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            return running_identity(config, phase)
+        except (FileNotFoundError, ProcessLookupError, RuntimeError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
 def state(root, value):
     atomic_write(root / "event", value)
 
@@ -134,7 +145,7 @@ def revert(root, config, drop):
         drop.unlink(missing_ok=True)
         system("daemon-reload")
         system("restart", config["unit"])
-        process = running_identity(config, "restored")
+        process = started_identity(config, "restored")
         atomic_write(path, json.dumps({"start":time.monotonic(), "process":process, "boot":boot_id()}))
         with transition_lock(root):
             state(root, "awaiting-restore-proof")
@@ -190,7 +201,7 @@ def run(root, user):
             atomic_write(drop, config["override"])
             system("daemon-reload")
             system("restart", config["unit"])
-            running_identity(config, "candidate")
+            started_identity(config, "candidate")
             state(root, "watching")
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
             state(root, "restoring")
