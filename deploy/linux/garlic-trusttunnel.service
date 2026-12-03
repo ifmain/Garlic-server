@@ -1,0 +1,16 @@
+[Unit]
+Description=Garlic TrustTunnel exit
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=%h/.config/garlic/trusttunnel.env
+
+[Service]
+EnvironmentFile=%h/.config/garlic/trusttunnel.env
+ExecStart=/usr/bin/garlic-server --role trusttunnel
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

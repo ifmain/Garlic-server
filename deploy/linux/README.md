@@ -37,6 +37,9 @@ command does not sign, publish, or upload either file.
 
 ## Первый администратор
 
+Для роли выхода TrustTunnel скопируйте `/usr/share/doc/garlic-server/examples/trusttunnel.env.example` в `~/.config/garlic/trusttunnel.env`. Укажите HTTPS-адрес службы авторизации, её доверенный CA и пути к сертификату и ключу выхода. После настройки запустите `systemctl --user enable --now garlic-trusttunnel.service`. Значение `GARLIC_TRUSTTUNNEL_BIND` определяет адрес и порт прослушивания.
+
+
 На новой входной ноде, под её служебным пользователем и после создания каталогов, используйте пути из своего `entry.env`. Пример для Bash:
 
 ```bash

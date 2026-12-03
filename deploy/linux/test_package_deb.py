@@ -86,11 +86,11 @@ class ReleasePackaging(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(ar["data.tar.gz"])) as data:
             self.assertEqual(data.extractfile("./usr/bin/garlic-server").read(), self.server)
             self.assertEqual(data.getmember("./usr/bin/garlic-server").mode, 0o755)
-            for unit in ("garlic-trust-control.socket", "garlic-trust-data.socket", "garlic-trust-forward@.service"):
+            for unit in ("garlic-trust-control.socket", "garlic-trust-data.socket", "garlic-trust-forward@.service", "garlic-trusttunnel.service"):
                 member = "./usr/lib/systemd/user/" + unit
                 self.assertEqual(data.extractfile(member).read(), f"deploy/linux/{unit}\n".encode())
                 self.assertEqual(data.getmember(member).mode, 0o644)
-            for name in ("stunnel-entry.conf.example", "stunnel-exit.conf.example"):
+            for name in ("stunnel-entry.conf.example", "stunnel-exit.conf.example", "trusttunnel.env.example"):
                 self.assertIn("./usr/share/doc/garlic-server/examples/" + name, data.getnames())
             self.assertIn("./usr/lib/systemd/user/garlic-stunnel@.service", data.getnames())
             embedded = json.load(data.extractfile("./usr/share/doc/garlic-server/build-provenance.json"))

@@ -111,7 +111,7 @@ def package(binaries, version, revision, root):
             raise ValueError(f"{name} is not a statically linked x86-64 Linux ELF executable")
         inputs[name] = sha256(content)
         entries.append(("usr/bin/" + name, content, 0o755))
-    for role in ("entry", "exit"):
+    for role in ("entry", "exit", "trusttunnel"):
         unit, example = f"garlic-{role}.service", role + ".env.example"
         entries.append(("usr/lib/systemd/user/" + unit,
                         git(root, "show", f"{revision}:deploy/linux/{unit}"), 0o644))
