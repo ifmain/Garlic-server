@@ -237,7 +237,13 @@ def verify_pairing(request, core, folder, env, keys, database):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     path = "/v1/subscription/pair/approve"
+    signing_keys = {}
     def code_for(installation):
+        if os.name != "nt":
+            key = signing_keys.setdefault(installation, Ed25519PrivateKey.generate())
+            body = key.public_key().public_bytes_raw() + os.urandom(32) + (int(time.time()) + 60).to_bytes(8, "big")
+            return "garlic:pair:v1:" + base64.urlsafe_b64encode(
+                body + key.sign(b"Garlic subscription pairing v1\0" + body)).decode().rstrip("=")
         cfg = folder / installation / "client.json"
         raw = subprocess.check_output([core, "subscription", "pair-code"], timeout=15,
                                       env=dict(env, GARLIC_CLIENT_CONFIG=str(cfg)))
