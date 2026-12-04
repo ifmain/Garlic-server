@@ -12,7 +12,7 @@ def origin(port): return f"https://127.0.0.1:{port}"
 def executable(bins, name):
     return bins / (name + ".exe" if os.name == "nt" else name)
 
-def start_exit(work,bins,stack,dns_names=("localhost",), *, start_server=subprocess.Popen):
+def start_exit(work,bins,stack,dns_names=("localhost",), *, start_server=subprocess.Popen, request_timeout=5):
     work.mkdir()
     certificates(work,dns_names=dns_names)
     port=free_port()
@@ -36,7 +36,7 @@ def start_exit(work,bins,stack,dns_names=("localhost",), *, start_server=subproc
     def request(path,body=None,token=None):
         headers={"Content-Type":"application/json"}
         if token:headers["Authorization"]="Bearer "+token
-        with http.open(Request(origin(port)+path, data=None if body is None else json.dumps(body).encode(),headers=headers),timeout=5) as res:return json.load(res)
+        with http.open(Request(origin(port)+path, data=None if body is None else json.dumps(body).encode(),headers=headers),timeout=request_timeout) as res:return json.load(res)
     wait(lambda:request("/v1/auth/info"))
     session=request("/v1/auth/login",{"username":"lab","password":password})["token"]
     if setup_registry:

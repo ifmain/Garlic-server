@@ -300,10 +300,7 @@ async fn info(State(app): State<Shared>, headers: HeaderMap) -> Reply {
     if let Ok(token) = bearer(&headers) {
         let token = token.to_owned();
         let local = app.clone();
-        let (user, _) = blocking(move || local.accounts.user(&token)).await?;
-        if user.role == garlic_relay_data::control::Role::Admin {
-            data["device_leases"] = json!(false);
-        }
+        blocking(move || local.accounts.user(&token)).await?;
         data["load_percent"] = json!(app.hub.load_percent());
         if let Some(path) = std::env::var_os("GARLIC_RECORD_PROFILE_FILE") {
             use tokio::io::AsyncReadExt;
@@ -418,6 +415,36 @@ async fn manage(
         return Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(result)).into_response());
     }
     let result = blocking(move || {
+        if matches!(body.action.as_str(), "group_enable" | "group_disable" | "group_expiry") {
+            app.accounts.require_admin(&token)?;
+            let scope = uuid::Uuid::parse_str(&body.username)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid subscription"))?;
+            let path = std::env::var_os("GARLIC_SUBSCRIPTION_DB").ok_or("subscription registry unavailable")?;
+            let path = std::path::Path::new(&path);
+            let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let aliases = crate::subscriptions::group_aliases(&db, scope)?;
+            app.accounts.update_group(&token, &aliases, &body.action, body.subscription.as_deref())?;
+            let mut users = app.accounts.admin_users(&token)?;
+            crate::subscriptions::admin_summaries(path, &mut users)?;
+            return Ok(json!({"ok":true,"action":body.action,"users":users}));
+        }
+        if body.action == "group_key" {
+            app.accounts.require_admin(&token)?;
+            let scope = uuid::Uuid::parse_str(&body.username)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid subscription"))?;
+            let path = std::env::var_os("GARLIC_SUBSCRIPTION_DB").ok_or("subscription registry unavailable")?;
+            let key = crate::subscriptions::shared_key(&app, std::path::Path::new(&path), scope)?;
+            return Ok(json!({"action":"group_key","token":key}));
+        }
+        if body.action == "premium" {
+            app.accounts.require_admin(&token)?;
+            let quota = body.subscription.as_deref().and_then(|value| value.parse::<i64>().ok());
+            let path = std::env::var_os("GARLIC_SUBSCRIPTION_DB").ok_or("subscription registry unavailable")?;
+            crate::subscriptions::set_premium(std::path::Path::new(&path), &body.username, quota)?;
+            let mut users = app.accounts.admin_users(&token)?;
+            crate::subscriptions::admin_summaries(std::path::Path::new(&path), &mut users)?;
+            return Ok(json!({"ok":true,"action":"premium","users":users}));
+        }
         let mut result = app.accounts.admin_manage(&token, body)?;
         if let Some(path) = std::env::var_os("GARLIC_SUBSCRIPTION_DB") {
             let path = std::path::Path::new(&path);
@@ -474,7 +501,7 @@ async fn claim(
     if token.starts_with("gs_") || user.username.starts_with(crate::accounts::admin::SUBSCRIPTION_ACCOUNT_PREFIX) {
         return Err(Failure(StatusCode::FORBIDDEN, "installation_proof_required".into()));
     }
-    if user.role == garlic_relay_data::control::Role::Admin {
+    if user.role == garlic_relay_data::control::Role::Admin && !app.require_device && app.authority.is_none() {
         let id = uuid::Uuid::parse_str(&body.device_id).ok().filter(|id| !id.is_nil())
             .ok_or_else(|| Failure(StatusCode::BAD_REQUEST, "device_authorization_failed".into()))?;
         return Ok(Json(json!({"device_id":id,"generation":1,"expires_at":now()+60,"token":crate::accounts::random_secret("")?})));
@@ -502,9 +529,8 @@ pub async fn check_lease(
     if !installation && (token.starts_with("gs_") || user.username.starts_with(crate::accounts::admin::SUBSCRIPTION_ACCOUNT_PREFIX)) {
         return Err(Failure(StatusCode::FORBIDDEN, "installation_proof_required".into()));
     }
-    if !installation && (user.role == garlic_relay_data::control::Role::Admin
-        || (!app.require_device && device.is_empty()))
-    {
+    if !installation && !app.require_device && app.authority.is_none()
+        && (device.is_empty() || user.role == garlic_relay_data::control::Role::Admin) {
         return Ok(());
     }
     if let Some(remote) = &app.authority {
@@ -563,7 +589,7 @@ async fn update_device(
     let auth = token.clone();
     let (user, _) = blocking(move || local.accounts.user(&auth)).await?;
     let installation = is_installation_lease(&body.token);
-    if !installation && user.role == garlic_relay_data::control::Role::Admin {
+    if !installation && user.role == garlic_relay_data::control::Role::Admin && !app.require_device && app.authority.is_none() {
         return Ok(Json(json!({"ok":true})));
     }
     if let Some(remote) = &app.authority {

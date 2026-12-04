@@ -105,6 +105,39 @@ fn generate_access_key(db: &mut Accounts, user: &User, prefix: &str) -> Result<(
 }
 
 impl AccountsService {
+    pub(crate) fn update_group(&self, token: &str, ids: &[uuid::Uuid], action: &str, expiry: Option<&str>) -> Result<(), SessionError> {
+        files::edit(&self.accounts, |db: &mut Accounts| {
+            check(db, &self.owner, token)?;
+            let names: Vec<_> = ids.iter().filter_map(|id| db.users.get(id))
+                .filter(|user| !user.username.starts_with(SUBSCRIPTION_ACCOUNT_PREFIX))
+                .map(|user| (user.id, user.username.clone(), user.role)).collect();
+            if names.is_empty() || names.iter().any(|(_, _, role)| *role == Role::Admin) {
+                return Err(operator::invalid());
+            }
+            match action {
+                "group_expiry" => {
+                    let expiry = expiry.ok_or_else(operator::invalid)?;
+                    for (_, name, _) in names {
+                        operator::apply(db, &name, operator::Change::Subscription(parse_subscription(expiry)?))?;
+                    }
+                }
+                "group_enable" | "group_disable" => {
+                    let enabled = action == "group_enable";
+                    for (id, _, _) in names {
+                        let row = db.users.get_mut(&id).ok_or_else(operator::invalid)?;
+                        if row.enabled == enabled { continue; }
+                        db.revision = db.revision.checked_add(1).ok_or_else(operator::invalid)?;
+                        row.revision = db.revision;
+                        row.updated_at = now();
+                        row.enabled = enabled;
+                    }
+                }
+                _ => return Err(operator::invalid()),
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn subscription_key(
         &self,
         scope: uuid::Uuid,

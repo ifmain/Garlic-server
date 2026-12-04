@@ -10,6 +10,43 @@ use serde_json::{json, Value};
 use std::path::Path;
 use uuid::Uuid;
 
+const PREMIUM_SQL: &str = "CREATE TABLE IF NOT EXISTS subscription_premium (
+    subscription_id TEXT PRIMARY KEY NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+    quota_gb INTEGER NOT NULL CHECK (quota_gb > 0)
+) STRICT";
+
+fn premium_quota(db: &Connection, scope: &str) -> rusqlite::Result<Option<i64>> {
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='subscription_premium' AND type='table')", [], |row| row.get::<_, bool>(0))? {
+        return Ok(None);
+    }
+    db.query_row("SELECT quota_gb FROM subscription_premium WHERE subscription_id=?1", [scope], |row| row.get(0)).optional()
+}
+
+pub(crate) fn set_premium(path: &Path, scope: &str, quota: Option<i64>) -> Result<(), SessionError> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid premium assignment");
+    let scope = Uuid::parse_str(scope).map_err(|_| invalid())?.to_string();
+    let quota = quota.ok_or_else(invalid)?;
+    if !(0..=1_000_000).contains(&quota) {
+        return Err(invalid().into());
+    }
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM subscriptions WHERE id=?1)", [&scope], |row| row.get::<_, bool>(0))? {
+        return Err(invalid().into());
+    }
+    tx.execute_batch(PREMIUM_SQL)?;
+    if quota == 0 {
+        tx.execute("DELETE FROM subscription_premium WHERE subscription_id=?1", [&scope])?;
+    } else {
+        tx.execute("INSERT INTO subscription_premium VALUES (?1,?2) ON CONFLICT(subscription_id) DO UPDATE SET quota_gb=excluded.quota_gb",
+                   rusqlite::params![scope, quota])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn admin_provision(path: &Path, id: &str, name: &str) -> Result<(), SessionError> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
@@ -51,6 +88,9 @@ pub(crate) fn admin_summaries(path: &Path, users: &mut [Value]) -> Result<(), Se
             user["subscription_name"] = json!(name);
             user["device_limit"] = json!(limit);
             user["active_devices"] = json!(count);
+            user["premium_gb"] = json!(premium_quota(&db, id)?);
+        } else if user["username"].as_str().is_some_and(|name| name.starts_with("svc-") || name == "sni_gateway") {
+            user["account_kind"] = json!("service");
         }
     }
     Ok(())
@@ -63,12 +103,17 @@ const SHARE_KEYS_SQL: &str = "CREATE TABLE IF NOT EXISTS subscription_keys (
 ) STRICT";
 
 fn eligible_share_scope(app: &Shared, db: &Connection, scope: Uuid) -> Result<(), SessionError> {
+    let aliases = group_aliases(db, scope)?;
+    if app.accounts.subscription_has_active_member(&aliases)? { Ok(()) }
+    else { Err(crate::accounts::SubscriptionExpired.into()) }
+}
+
+pub(crate) fn group_aliases(db: &Connection, scope: Uuid) -> Result<Vec<Uuid>, SessionError> {
     let mut statement = db.prepare("SELECT legacy_user_id FROM account_aliases WHERE subscription_id=?1")?;
     let ids = statement.query_map([scope.to_string()], |row| row.get::<_, String>(0))?;
     let mut aliases = Vec::new();
     for id in ids { aliases.push(Uuid::parse_str(&id?)?); }
-    if app.accounts.subscription_has_active_member(&aliases)? { Ok(()) }
-    else { Err(crate::accounts::SubscriptionExpired.into()) }
+    Ok(aliases)
 }
 
 fn subscription_id(db: &Connection, user: Uuid) -> Result<Uuid, SessionError> {
@@ -98,27 +143,34 @@ pub(crate) async fn copy_key(
         blocking(move || {
             let (user, _) = app.accounts.user(&token)?;
             let path = std::env::var_os("GARLIC_SUBSCRIPTION_DB").ok_or("subscription registry unavailable")?;
-            let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-            db.busy_timeout(std::time::Duration::from_secs(2))?;
-            db.pragma_update(None, "foreign_keys", true)?;
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let scope = subscription_id(&tx, user.id)?;
-            eligible_share_scope(&app, &tx, scope)?;
-            tx.execute_batch(SHARE_KEYS_SQL)?;
-            let previous: Option<String> = tx.query_row("SELECT token FROM subscription_keys WHERE subscription_id=?1",
-                                                       [scope.to_string()], |row| row.get(0)).optional()?;
-            let (alias, key) = app.accounts.subscription_key(scope, previous.as_deref())?;
-            tx.execute("INSERT INTO account_aliases VALUES (?1,?2,'Ключ подписки') ON CONFLICT(legacy_user_id) DO NOTHING",
-                       rusqlite::params![alias.to_string(), scope.to_string()])?;
-            if subscription_id(&tx, alias)? != scope { return Err(crate::accounts::denied()); }
-            tx.execute("INSERT INTO subscription_keys VALUES (?1,?2,?3) ON CONFLICT(subscription_id) DO UPDATE
-                        SET user_id=excluded.user_id,token=excluded.token",
-                       rusqlite::params![scope.to_string(), alias.to_string(), key])?;
-            tx.commit()?;
-            Ok(json!({"id":scope,"key":key}))
+            let path = Path::new(&path);
+            let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let scope = subscription_id(&db, user.id)?;
+            Ok(json!({"id":scope,"key":shared_key(&app, path, scope)?}))
         }).await?
     };
     Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(value)))
+}
+
+pub(crate) fn shared_key(app: &Shared, path: &Path, scope: Uuid) -> Result<String, SessionError> {
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    eligible_share_scope(app, &tx, scope)?;
+    tx.execute_batch(SHARE_KEYS_SQL)?;
+    let id = scope.to_string();
+    let previous: Option<String> = tx.query_row("SELECT token FROM subscription_keys WHERE subscription_id=?1",
+                                               [&id], |row| row.get(0)).optional()?;
+    let (alias, key) = app.accounts.subscription_key(scope, previous.as_deref())?;
+    tx.execute("INSERT INTO account_aliases VALUES (?1,?2,'Ключ подписки') ON CONFLICT(legacy_user_id) DO NOTHING",
+               rusqlite::params![alias.to_string(), id])?;
+    if subscription_id(&tx, alias)? != scope { return Err(crate::accounts::denied()); }
+    tx.execute("INSERT INTO subscription_keys VALUES (?1,?2,?3) ON CONFLICT(subscription_id) DO UPDATE
+                SET user_id=excluded.user_id,token=excluded.token",
+               rusqlite::params![id, alias.to_string(), key])?;
+    tx.commit()?;
+    Ok(key)
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -203,6 +255,9 @@ pub(crate) fn summary(tx: &rusqlite::Transaction<'_>, path: &Path, id: &str) -> 
     summary["active_devices"] = json!(devices.len());
     summary["devices"] = json!(devices);
     summary["maintenance_nodes"] = json!(garlic_registry::maintenance::nodes(tx)?);
+    if let Some(quota) = premium_quota(tx, id)? {
+        summary["premium_gb"] = json!(quota);
+    }
     if let Some(grant) = summary["id"]
         .as_str()
         .and_then(|id| download_grant(path, id))
@@ -241,6 +296,29 @@ pub(crate) async fn me(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn premium_quota_is_scoped_and_removed_cleanly() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("registry.db");
+        let mut db = Connection::open(&path).unwrap();
+        let first = Uuid::new_v4().to_string();
+        let second = Uuid::new_v4().to_string();
+        db.execute_batch(garlic_registry::SCHEMA).unwrap();
+        for id in [&first, &second] {
+            db.execute("INSERT INTO subscriptions VALUES(?,'Test',5)", [id]).unwrap();
+        }
+        assert!(set_premium(&path, &first, Some(-1)).is_err());
+        assert!(set_premium(&path, &Uuid::new_v4().to_string(), Some(5)).is_err());
+        set_premium(&path, &first, Some(20)).unwrap();
+        let tx = db.transaction().unwrap();
+        assert_eq!(summary(&tx, &path, &first).unwrap().unwrap()["premium_gb"], 20);
+        assert!(summary(&tx, &path, &second).unwrap().unwrap().get("premium_gb").is_none());
+        tx.commit().unwrap();
+        set_premium(&path, &first, Some(0)).unwrap();
+        let tx = db.transaction().unwrap();
+        assert!(summary(&tx, &path, &first).unwrap().unwrap().get("premium_gb").is_none());
+    }
 
     #[test]
     fn alias_subscription_lookup_reports_maintenance() {
