@@ -529,10 +529,6 @@ pub async fn check_lease(
     if !installation && (token.starts_with("gs_") || user.username.starts_with(crate::accounts::admin::SUBSCRIPTION_ACCOUNT_PREFIX)) {
         return Err(Failure(StatusCode::FORBIDDEN, "installation_proof_required".into()));
     }
-    if !installation && !app.require_device && app.authority.is_none()
-        && (device.is_empty() || user.role == garlic_relay_data::control::Role::Admin) {
-        return Ok(());
-    }
     if let Some(remote) = &app.authority {
         remote
             .request("v1/auth/device/check", token, Some(json!({"token":device})))
@@ -540,14 +536,14 @@ pub async fn check_lease(
     } else {
         let user = user.clone();
         let device = device.to_owned();
+        let legacy_exempt = !app.require_device
+            && (device.is_empty() || user.role == garlic_relay_data::control::Role::Admin);
         blocking(move || {
-            if installation {
-                let key = app.devices.installation(user.id, &device)?;
+            if let Some(key) = app.devices.installation(user.id, &device, !legacy_exempt)? {
                 crate::subscription_pairing::require_active_installation(user.id, key)?;
-                crate::subscriptions::require_share_subscription(&app, &user)
-            } else {
-                app.devices.valid(user.id, &device)
+                crate::subscriptions::require_share_subscription(&app, &user)?;
             }
+            Ok(())
         }).await?;
     }
     Ok(())
@@ -588,10 +584,6 @@ async fn update_device(
     let local = app.clone();
     let auth = token.clone();
     let (user, _) = blocking(move || local.accounts.user(&auth)).await?;
-    let installation = is_installation_lease(&body.token);
-    if !installation && user.role == garlic_relay_data::control::Role::Admin && !app.require_device && app.authority.is_none() {
-        return Ok(Json(json!({"ok":true})));
-    }
     if let Some(remote) = &app.authority {
         return Ok(Json(
             remote
@@ -608,13 +600,14 @@ async fn update_device(
         ));
     }
     blocking(move || {
-        if installation {
+        if let Some(key) = app.devices.installation(user.id, &body.token, false)? {
             if !release {
-                let key = app.devices.installation(user.id, &body.token)?;
                 crate::subscription_pairing::require_active_installation(user.id, key)?;
                 crate::subscriptions::require_share_subscription(&app, &user)?;
             }
             app.devices.update_installation(user.id, &body.token, release)
+        } else if user.role == garlic_relay_data::control::Role::Admin && !app.require_device {
+            Ok(())
         } else {
             app.devices.update(user.id, &body.token, release)
         }

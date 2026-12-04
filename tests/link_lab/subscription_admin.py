@@ -1,12 +1,16 @@
 """Exercise subscription-level administration against a disposable coordinator."""
 
 import argparse
+import base64
 import contextlib
+from hashlib import sha256
+import os
 from pathlib import Path
 import secrets
 import sqlite3
 import subprocess
 import tempfile
+import time
 from urllib.error import HTTPError
 
 from run import executable, start_exit
@@ -47,6 +51,34 @@ def verify(bins):
 
         forbidden(lambda: change("premium", "20", legacy))
         forbidden(lambda: change("group_key", token=legacy))
+        owner_id = api("/v1/auth/me", token=legacy)["principal"]["user_id"]
+        installation = secrets.token_bytes(32)
+        with contextlib.closing(sqlite3.connect(root / "subscriptions.sqlite")) as db, db:
+            db.execute("INSERT INTO devices VALUES(?, ?, 'Windows fixture', ?, NULL, NULL)",
+                       (installation, scope, int(time.time())))
+
+        def encoded(data):
+            return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+        lease = secrets.token_urlsafe(32)
+        bind = [auth, "leases", "bind-installation", root / "users.json",
+                owner_id, encoded(installation), "--hash-stdin"]
+        env = {**os.environ, "GARLIC_SUBSCRIPTION_DB": str(root / "subscriptions.sqlite")}
+        lease_hash = encoded(sha256(lease.encode()).digest())
+        subprocess.run(bind, input=lease_hash, text=True, env=env, check=True, stdout=subprocess.DEVNULL)
+        check = {"token": lease}
+        assert api("/v1/auth/device/check", check, legacy)["ok"]
+        assert api("/v1/auth/device/renew", check, legacy)["ok"]
+        try:
+            api("/v1/auth/device/check", check, other)
+        except HTTPError as error:
+            assert error.code == 409
+        else:
+            raise AssertionError("A different alias used the migrated lease")
+        assert api("/v1/subscription/device/revoke", {"device_id": installation.hex()}, legacy)["revoked"]
+        forbidden(lambda: api("/v1/auth/device/check", check, legacy))
+        forbidden(lambda: api("/v1/auth/device/renew", check, legacy))
+        assert subprocess.run(bind, input=lease_hash, text=True, env=env, capture_output=True).returncode
         key = change("group_key")["token"]
         assert key == change("group_key")["token"]
         visible = [row for row in change("premium", "20")["users"] if row.get("subscription_id") == scope]
@@ -61,7 +93,7 @@ def verify(bins):
             assert api("/v1/subscription/me", token=token)["id"] == scope
         change("premium", "0")
         assert "premium_gb" not in api("/v1/subscription/me", token=legacy)
-        print("PASS two aliases, canonical key, admin-only controls and preserved keys after reactivation")
+        print("PASS two aliases, canonical key, admin-only controls, key retention and bound legacy lease revocation")
 
 
 if __name__ == "__main__":

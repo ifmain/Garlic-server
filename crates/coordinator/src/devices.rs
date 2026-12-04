@@ -2,6 +2,7 @@ use crate::{
     accounts::{now, random_secret, token_hash},
     files,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use garlic_relay_session::SessionError;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -112,29 +113,6 @@ impl DeviceStore {
         )
     }
 
-    pub fn valid(&self, user: Uuid, token: &str) -> Result<(), SessionError> {
-        let state: Devices = match files::read(&self.path) {
-            Err(err)
-                if err
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                return Err(DeviceError::InUse.into())
-            }
-            other => other?,
-        };
-        let hash = token_hash(token);
-        if state
-            .leases
-            .get(&user)
-            .is_some_and(|l| l.token_hash == hash && l.expires_at > now())
-        {
-            Ok(())
-        } else {
-            Err(DeviceError::InUse.into())
-        }
-    }
-
     pub fn update(&self, user: Uuid, token: &str, release: bool) -> Result<(), SessionError> {
         let hash = token_hash(token);
         files::edit_or_create(
@@ -173,18 +151,55 @@ impl DeviceStore {
         })
     }
 
-    pub(crate) fn installation(&self, user: Uuid, token: &str) -> Result<[u8; 32], SessionError> {
-        let state: Devices = files::read(&self.path).map_err(|error| {
-            if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-                DeviceError::InUse.into()
-            } else {
-                error
+    pub(crate) fn installation(
+        &self,
+        user: Uuid,
+        token: &str,
+        require_legacy: bool,
+    ) -> Result<Option<[u8; 32]>, SessionError> {
+        let state: Devices = match files::read(&self.path) {
+            Ok(state) => state,
+            Err(error) if error.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Devices::default(),
+            Err(error) => return Err(error),
+        };
+        let hash = token_hash(token);
+        let time = now();
+        match state.installation_leases.get(&hash) {
+            Some(lease) if lease.user == user && lease.expires_at > time => Ok(Some(lease.installation)),
+            None if !is_installation_lease(token)
+                && (!require_legacy || state.leases.get(&user)
+                    .is_some_and(|lease| lease.token_hash == hash && lease.expires_at > time)) => Ok(None),
+            _ => Err(DeviceError::InUse.into()),
+        }
+    }
+
+    /// Preserve an existing lease during an operator-controlled upgrade.
+    /// The installed device must already belong to this subscription.
+    pub fn bind_existing_installation(
+        &self,
+        user: Uuid,
+        installation: [u8; 32],
+        hash: &str,
+    ) -> Result<(), SessionError> {
+        if !URL_SAFE_NO_PAD.decode(hash).is_ok_and(|bytes| bytes.len() == 32) {
+            return Err(DeviceError::Invalid.into());
+        }
+        crate::subscription_pairing::require_active_installation(user, installation)?;
+        files::edit_or_create(&self.path, || Ok(Devices::default()), |state| {
+            if state.leases.values().any(|lease| lease.token_hash == hash)
+                || state.installation_leases.get(hash)
+                    .is_some_and(|lease| lease.user != user || lease.installation != installation)
+            {
+                return Err(DeviceError::InUse.into());
             }
-        })?;
-        let lease = state.installation_leases.get(&token_hash(token))
-            .filter(|lease| lease.user == user && lease.expires_at > now())
-            .ok_or(DeviceError::InUse)?;
-        Ok(lease.installation)
+            state.installation_leases.insert(hash.to_owned(), InstallationLease {
+                user,
+                installation,
+                expires_at: now() + 60,
+            });
+            Ok(())
+        })
     }
 
     pub(crate) fn update_installation(&self, user: Uuid, token: &str, release: bool) -> Result<(), SessionError> {

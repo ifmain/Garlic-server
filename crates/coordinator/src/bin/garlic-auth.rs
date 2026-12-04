@@ -5,8 +5,10 @@ use garlic_coordinator::{
         now,
         operator::{self, Change},
     },
+    devices::DeviceStore,
     files,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use garlic_relay_data::control::Role;
 use garlic_relay_session::{
     identity::{Challenge, Identity, IdentityFile, KeyRing},
@@ -75,6 +77,13 @@ fn cli(args: &[&str]) -> Result<(), SessionError> {
             serde_json::to_string(&operator::nodes(Path::new(p))?)?
         ),
         ["nodes", "revoke", p, id] => operator::revoke(Path::new(p), id)?,
+        ["leases", "bind-installation", p, user, installation, "--hash-stdin"] => {
+            let installation = URL_SAFE_NO_PAD.decode(installation)?.try_into()
+                .map_err(|_| "invalid installation key")?;
+            DeviceStore::for_accounts(Path::new(p))
+                .bind_existing_installation(uuid::Uuid::parse_str(user)?, installation, &password()?)?;
+            println!("Existing lease bound to active installation");
+        }
         ["identity", "challenge", p, k, label] => {
             let ring = files::read(Path::new(k))?;
             let request = files::edit_or_create(Path::new(p), IdentityFile::generate, |file| {
@@ -99,7 +108,7 @@ fn cli(args: &[&str]) -> Result<(), SessionError> {
         }
         _ => {
             return Err(
-                "usage: garlic-auth keys|users|nodes|identity OPERATION FILE [arguments]".into(),
+                "usage: garlic-auth keys|users|nodes|leases|identity OPERATION FILE [arguments]".into(),
             )
         }
     }
