@@ -10,6 +10,117 @@ use serde_json::{json, Value};
 use std::path::Path;
 use uuid::Uuid;
 
+pub(crate) fn admin_provision(path: &Path, id: &str, name: &str) -> Result<(), SessionError> {
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let exists = tx.query_row("SELECT 1 FROM account_aliases WHERE legacy_user_id=?1", [id], |_| Ok(()))
+        .optional()?.is_some();
+    if !exists {
+        tx.execute("INSERT INTO subscriptions (id,display_name,device_limit) VALUES (?1,?2,5)",
+                   rusqlite::params![id, name])?;
+        tx.execute("INSERT INTO account_aliases (legacy_user_id,subscription_id,display_name) VALUES (?1,?1,?2)",
+                   rusqlite::params![id, name])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn admin_summaries(path: &Path, users: &mut [Value]) -> Result<(), SessionError> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    let mut query = db.prepare(
+        "WITH totals AS (
+            SELECT subscription_id, count(*) AS active_devices FROM devices
+            WHERE revoked_at IS NULL GROUP BY subscription_id
+         )
+         SELECT a.legacy_user_id, s.id, s.display_name, s.device_limit, coalesce(t.active_devices,0)
+         FROM account_aliases a JOIN subscriptions s ON s.id=a.subscription_id
+         LEFT JOIN totals t ON t.subscription_id=s.id",
+    )?;
+    let summaries = query.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, (
+            row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+            row.get::<_, Option<i64>>(3)?, row.get::<_, i64>(4)?,
+        )))
+    })?.collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
+    for user in users {
+        if let Some((id, name, limit, count)) = user["user_id"].as_str().and_then(|id| summaries.get(id)) {
+            user["subscription_id"] = json!(id);
+            user["subscription_name"] = json!(name);
+            user["device_limit"] = json!(limit);
+            user["active_devices"] = json!(count);
+        }
+    }
+    Ok(())
+}
+
+const SHARE_KEYS_SQL: &str = "CREATE TABLE IF NOT EXISTS subscription_keys (
+    subscription_id TEXT PRIMARY KEY NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+    user_id TEXT UNIQUE NOT NULL,
+    token TEXT NOT NULL
+) STRICT";
+
+fn eligible_share_scope(app: &Shared, db: &Connection, scope: Uuid) -> Result<(), SessionError> {
+    let mut statement = db.prepare("SELECT legacy_user_id FROM account_aliases WHERE subscription_id=?1")?;
+    let ids = statement.query_map([scope.to_string()], |row| row.get::<_, String>(0))?;
+    let mut aliases = Vec::new();
+    for id in ids { aliases.push(Uuid::parse_str(&id?)?); }
+    if app.accounts.subscription_has_active_member(&aliases)? { Ok(()) }
+    else { Err(crate::accounts::SubscriptionExpired.into()) }
+}
+
+fn subscription_id(db: &Connection, user: Uuid) -> Result<Uuid, SessionError> {
+    let id: String = db.query_row("SELECT subscription_id FROM account_aliases WHERE legacy_user_id=?1",
+                                  [user.to_string()], |row| row.get(0))?;
+    Ok(Uuid::parse_str(&id)?)
+}
+
+pub(crate) fn require_share_subscription(app: &Shared, user: &garlic_relay_data::control::User) -> Result<(), SessionError> {
+    if !user.username.starts_with(crate::accounts::admin::SUBSCRIPTION_ACCOUNT_PREFIX) {
+        return Ok(());
+    }
+    let path = std::env::var_os("GARLIC_SUBSCRIPTION_DB").ok_or("subscription registry unavailable")?;
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    eligible_share_scope(app, &db, subscription_id(&db, user.id)?)
+}
+
+pub(crate) async fn copy_key(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+) -> Result<impl axum::response::IntoResponse, Failure> {
+    let token = bearer(&headers)?.to_owned();
+    let value = if let Some(remote) = &app.authority {
+        remote.request("v1/subscription/key", &token, Some(json!({}))).await?
+    } else {
+        blocking(move || {
+            let (user, _) = app.accounts.user(&token)?;
+            let path = std::env::var_os("GARLIC_SUBSCRIPTION_DB").ok_or("subscription registry unavailable")?;
+            let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            db.busy_timeout(std::time::Duration::from_secs(2))?;
+            db.pragma_update(None, "foreign_keys", true)?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let scope = subscription_id(&tx, user.id)?;
+            eligible_share_scope(&app, &tx, scope)?;
+            tx.execute_batch(SHARE_KEYS_SQL)?;
+            let previous: Option<String> = tx.query_row("SELECT token FROM subscription_keys WHERE subscription_id=?1",
+                                                       [scope.to_string()], |row| row.get(0)).optional()?;
+            let (alias, key) = app.accounts.subscription_key(scope, previous.as_deref())?;
+            tx.execute("INSERT INTO account_aliases VALUES (?1,?2,'Ключ подписки') ON CONFLICT(legacy_user_id) DO NOTHING",
+                       rusqlite::params![alias.to_string(), scope.to_string()])?;
+            if subscription_id(&tx, alias)? != scope { return Err(crate::accounts::denied()); }
+            tx.execute("INSERT INTO subscription_keys VALUES (?1,?2,?3) ON CONFLICT(subscription_id) DO UPDATE
+                        SET user_id=excluded.user_id,token=excluded.token",
+                       rusqlite::params![scope.to_string(), alias.to_string(), key])?;
+            tx.commit()?;
+            Ok(json!({"id":scope,"key":key}))
+        }).await?
+    };
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(value)))
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 struct DownloadGrant {
     scope: String,

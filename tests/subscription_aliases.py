@@ -62,6 +62,8 @@ def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
         cleanup.callback(stop)
         wait(lambda: request("/v1/auth/info"))
         admin = request("/v1/auth/login", {"username": "operator", "password": password})["token"]
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.executescript(schema.read_text())
         keys = [request("/v1/auth/users", {"action": "create", "username": name}, admin)["token"]
                 for name in ("first", "second", "other")]
         profiles = [request("/v1/auth/me", token=key)["user"] for key in keys]
@@ -70,12 +72,11 @@ def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
         device_keys = [key.public_key().public_bytes_raw() for key in installations]
         first_scope, other_scope = "1" * 32, "2" * 32
         with contextlib.closing(sqlite3.connect(database)) as db, db:
-            db.executescript(schema.read_text())
             db.executemany("INSERT INTO subscriptions VALUES (?,?,?)",
                            [(first_scope,"shared",5), (other_scope,"other",None)])
             for profile, group in zip(profiles, [first_scope, first_scope, other_scope]):
-                db.execute("INSERT INTO account_aliases VALUES (?,?,?)",
-                           (profile["user_id"], group, profile["username"]))
+                db.execute("UPDATE account_aliases SET subscription_id=? WHERE legacy_user_id=?",
+                           (group, profile["user_id"]))
             db.executemany("INSERT INTO devices VALUES(?,?,?,1,NULL,?)",
                            [(device_keys[0],first_scope,"phone",None), (device_keys[1],first_scope,"revoked",2),
                             (device_keys[2],other_scope,"desktop",None)])

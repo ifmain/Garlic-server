@@ -1,6 +1,66 @@
 use crate::http::{bearer, blocking, Failure, Shared};
 use axum::{extract::State, http::{HeaderMap, StatusCode}, Json};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+const STAGES: [&str; 12] = [
+    "discovery", "login", "profile", "directory", "device_claim", "device_check",
+    "device_renew", "subscription", "account_admin", "fleet_admin", "stream_open", "exchange_open",
+];
+
+#[derive(Default)]
+struct Requests {
+    requests: AtomicU64,
+    client_errors: AtomicU64,
+    server_errors: AtomicU64,
+    slow: AtomicU64,
+    max_ms: AtomicU64,
+}
+
+static REQUESTS: [Requests; STAGES.len()] = [const {
+    Requests {
+        requests: AtomicU64::new(0), client_errors: AtomicU64::new(0),
+        server_errors: AtomicU64::new(0), slow: AtomicU64::new(0), max_ms: AtomicU64::new(0),
+    }
+}; STAGES.len()];
+
+pub(crate) fn record(stage: &str, status: StatusCode, elapsed_ms: u64) -> bool {
+    let Some(index) = STAGES.iter().position(|name| *name == stage) else { return false; };
+    let stats = &REQUESTS[index];
+    stats.requests.fetch_add(1, Relaxed);
+    stats.max_ms.fetch_max(elapsed_ms, Relaxed);
+    let slow = (elapsed_ms >= 1_000).then(|| stats.slow.fetch_add(1, Relaxed) + 1);
+    let sample = if status.is_server_error() {
+        Some(stats.server_errors.fetch_add(1, Relaxed) + 1)
+    } else if status.is_client_error() {
+        Some(stats.client_errors.fetch_add(1, Relaxed) + 1)
+    } else {
+        slow
+    };
+    sample.is_some_and(|count| count <= 3 || count.is_power_of_two())
+}
+
+fn diagnostics() -> Value {
+    #[cfg(target_os = "linux")]
+    let (rss_kib, load_1m) = (
+        std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
+            status.lines().find_map(|line| line.strip_prefix("VmRSS:")
+                .and_then(|entry| entry.split_whitespace().next())?.parse::<u64>().ok())
+        }),
+        std::fs::read_to_string("/proc/loadavg").ok().and_then(|load| {
+            load.split_whitespace().next()?.parse::<f64>().ok()
+        }),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (rss_kib, load_1m) = (None::<u64>, None::<f64>);
+    let stages = STAGES.into_iter().zip(&REQUESTS).map(|(stage, counts)| json!({
+        "stage": stage, "requests": counts.requests.load(Relaxed),
+        "client_errors": counts.client_errors.load(Relaxed),
+        "server_errors": counts.server_errors.load(Relaxed),
+        "slow": counts.slow.load(Relaxed), "max_ms": counts.max_ms.load(Relaxed),
+    })).collect::<Vec<_>>();
+    json!({"rss_kib":rss_kib,"load_1m":load_1m,"stages":stages})
+}
 
 async fn check(app: &Shared, headers: &HeaderMap) -> Result<(), Failure> {
     let token = bearer(headers)?.to_owned();
@@ -38,6 +98,7 @@ pub(crate) async fn list(State(app): State<Shared>, headers: HeaderMap) -> Resul
     Ok(Json(json!({
         "name":app.service_name, "services":services, "device_leases":app.require_device,
         "stunnel":profile.map(|profile| json!({"profile":profile,"active":active})),
+        "diagnostics":diagnostics(),
     })))
 }
 

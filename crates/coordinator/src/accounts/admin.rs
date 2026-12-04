@@ -62,7 +62,14 @@ fn rows(db: &Accounts) -> Vec<Value> {
         .collect()
 }
 
+pub(crate) const SUBSCRIPTION_ACCOUNT_PREFIX: &str = "garlic-subscription-";
+
 fn access_key(db: &mut Accounts, user: &User, action: &str) -> Result<Value, SessionError> {
+    let (token, expires_at) = generate_access_key(db, user, "gu")?;
+    Ok(json!({"ok":true,"action":action,"username":user.username,"user":profile(user),"token":token,"expires_at":expires_at}))
+}
+
+fn generate_access_key(db: &mut Accounts, user: &User, prefix: &str) -> Result<(String, u64), SessionError> {
     let time = now();
     if !user.enabled {
         return Err(denied());
@@ -73,7 +80,7 @@ fn access_key(db: &mut Accounts, user: &User, action: &str) -> Result<Value, Ses
     let mut bytes = [0u8; 24];
     getrandom::fill(&mut bytes)
         .map_err(|_| io::Error::other("system random generator unavailable"))?;
-    let token = format!("gu_{}_{}", user.id.simple(), B64.encode(bytes));
+    let token = format!("{prefix}_{}_{}", user.id.simple(), B64.encode(bytes));
     let expires_at = time + 31_536_000;
     db.sessions.retain(|_, s| s.expires_at > time);
     db.sessions.insert(
@@ -94,12 +101,44 @@ fn access_key(db: &mut Accounts, user: &User, action: &str) -> Result<Value, Ses
             expires_at,
         },
     );
-    Ok(
-        json!({"ok":true,"action":action,"username":user.username,"user":profile(user),"token":token,"expires_at":expires_at}),
-    )
+    Ok((token, expires_at))
 }
 
 impl AccountsService {
+    pub(crate) fn subscription_key(
+        &self,
+        scope: uuid::Uuid,
+        existing: Option<&str>,
+    ) -> Result<(uuid::Uuid, String), SessionError> {
+        let name = format!("{SUBSCRIPTION_ACCOUNT_PREFIX}{}", scope.simple());
+        if let Some(token) = existing {
+            if let Ok((user, _)) = self.user(token) {
+                if user.username == name && user.role == Role::Client && token.starts_with("gs_") {
+                    return Ok((user.id, token.to_string()));
+                }
+            }
+        }
+        files::edit(&self.accounts, |db: &mut Accounts| {
+            let user = if let Some(user) = db.users.values().find(|user| user.username == name) {
+                if user.role != Role::Client { return Err(denied()); }
+                user.clone()
+            } else {
+                let disabled_password = operator::hash_password(&random_secret("")?)?;
+                operator::insert(db, &name, disabled_password, Role::Client, Subscription::Unlimited)?
+            };
+            let (token, _) = generate_access_key(db, &user, "gs")?;
+            Ok((user.id, token))
+        })
+    }
+
+    pub(crate) fn subscription_has_active_member(&self, aliases: &[uuid::Uuid]) -> Result<bool, SessionError> {
+        let db: Accounts = files::read(&self.accounts)?;
+        let time = now();
+        Ok(aliases.iter().filter_map(|id| db.users.get(id)).any(|user| {
+            !user.username.starts_with(SUBSCRIPTION_ACCOUNT_PREFIX) && eligible(user, time)
+        }))
+    }
+
     pub fn require_admin(&self, token: &str) -> Result<(), SessionError> {
         check(&files::read(&self.accounts)?, &self.owner, token)
     }
@@ -111,6 +150,11 @@ impl AccountsService {
     pub fn admin_manage(&self, token: &str, request: Manage) -> Result<Value, SessionError> {
         let db = files::read(&self.accounts)?;
         check(&db, &self.owner, token)?;
+        if request.username.starts_with(SUBSCRIPTION_ACCOUNT_PREFIX)
+            || request.new_username.as_deref().is_some_and(|name| name.starts_with(SUBSCRIPTION_ACCOUNT_PREFIX))
+        {
+            return Err(operator::invalid());
+        }
         // Do password hashing outside the writer lock, then recheck the administrator inside it.
         let new_hash = if request.action == "create" {
             operator::validate_name(&request.username)?;

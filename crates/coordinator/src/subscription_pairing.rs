@@ -11,11 +11,15 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 // The device signs the domain followed by its public key (32), a fresh random
 // nonce (32) and expiration in Unix seconds (8, big endian). The QR contains no
 // subscription credential. Its holder must already be signed in to approve it.
 use garlic_relay_data::subscription_pairing::{DOMAIN, BODY, LIFETIME_SECS, PREFIX};
+
+const LEASE_PREFIX: &str = "garlic:lease:v1:";
+const LEASE_DOMAIN: &[u8] = b"Garlic subscription lease v1\0";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -90,50 +94,78 @@ pub(crate) async fn approve(
                 .await?,
         ));
     }
-    let result = blocking(move || -> Result<_, SessionError> {
+    let result = blocking(move || {
         let (user, _) = app.accounts.user(&token)?;
         let Some(proof) = verify(&input.code, PREFIX, DOMAIN) else { return Ok(Err((StatusCode::BAD_REQUEST, "invalid_pairing"))); };
-        let Some(path) = std::env::var_os("GARLIC_SUBSCRIPTION_DB") else { return Ok(Err((StatusCode::NOT_FOUND, "subscription_unavailable"))); };
-        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        db.pragma_update(None, "foreign_keys", true)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
-        if proof.expires <= now || proof.expires > now + LIFETIME_SECS {
-            return Ok(Err((StatusCode::BAD_REQUEST, "invalid_pairing_expiry")));
-        }
-        let owner: Option<String> = tx.query_row(
-            "SELECT subscription_id FROM account_aliases WHERE legacy_user_id=?1", [user.id.to_string()], |r| r.get(0)).optional()?;
-        let Some(owner) = owner else { return Ok(Err((StatusCode::NOT_FOUND, "subscription_unavailable"))); };
-        tx.execute("DELETE FROM pairing_requests WHERE expires_at<=?1", [now])?;
-        if tx.execute("INSERT INTO pairing_requests(challenge_hash,installation_key,expires_at,consumed_at) VALUES(?1,?2,?3,?4) ON CONFLICT(challenge_hash) DO NOTHING",
-            params![proof.nonce_hash, proof.key, proof.expires, now])? == 0 {
-            return Ok(Err((StatusCode::CONFLICT, "pairing_already_used")));
-        }
-        let existing: Option<(String, Option<i64>)> = tx.query_row(
-            "SELECT subscription_id,revoked_at FROM devices WHERE installation_key=?1", [proof.key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        let confirmed = proof.confirmed_name(&name);
-        match existing {
-            Some((group, None)) if group == owner => {
-                tx.execute(
-                    "UPDATE devices SET display_name=?1 WHERE installation_key=?2
-                     AND subscription_id=?3 AND revoked_at IS NULL
-                     AND ?1 IS NOT NULL AND display_name<>?1
-                     AND (?4 OR display_name IN ('Garlic Legacy','Garlic для Android','Garlic для Windows'))",
-                    params![confirmed.or(proof.platform_name), proof.key, owner, confirmed.is_some()],
-                )?;
-            }
-            Some(_) => return Ok(Err((StatusCode::CONFLICT, "invalid_device_binding"))),
-            None => {
-                let allowed: bool = tx.query_row("SELECT device_limit IS NULL OR device_limit > (SELECT count(*) FROM devices WHERE subscription_id=?1 AND revoked_at IS NULL) FROM subscriptions WHERE id=?1", [&owner], |r| r.get(0))?;
-                if !allowed { return Ok(Err((StatusCode::CONFLICT, "device_limit_reached"))); }
-                tx.execute("INSERT INTO devices(installation_key,subscription_id,display_name,enrolled_at) VALUES(?1,?2,?3,?4)", params![proof.key, owner, confirmed.or(proof.platform_name).unwrap_or("Garlic Legacy"), now])?;
-            }
-        }
-        tx.commit()?;
-        Ok(Ok(()))
+        enroll(user.id, proof, &name)
     }).await?;
     result.map_err(|(status, message)| Failure(status, message.into()))?;
     Ok(Json(json!({"approved":true})))
+}
+
+type Enrollment = Result<[u8; 32], (StatusCode, &'static str)>;
+
+fn enroll(user: Uuid, proof: Proof, name: &str) -> Result<Enrollment, SessionError> {
+    let Some(path) = std::env::var_os("GARLIC_SUBSCRIPTION_DB") else { return Ok(Err((StatusCode::NOT_FOUND, "subscription_unavailable"))); };
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+    if proof.expires <= now || proof.expires > now + LIFETIME_SECS {
+        return Ok(Err((StatusCode::BAD_REQUEST, "invalid_pairing_expiry")));
+    }
+    let owner: Option<String> = tx.query_row(
+        "SELECT subscription_id FROM account_aliases WHERE legacy_user_id=?1", [user.to_string()], |r| r.get(0)).optional()?;
+    let Some(owner) = owner else { return Ok(Err((StatusCode::NOT_FOUND, "subscription_unavailable"))); };
+    tx.execute("DELETE FROM pairing_requests WHERE expires_at<=?1", [now])?;
+    if tx.execute("INSERT INTO pairing_requests(challenge_hash,installation_key,expires_at,consumed_at) VALUES(?1,?2,?3,?4) ON CONFLICT(challenge_hash) DO NOTHING",
+        params![proof.nonce_hash, proof.key, proof.expires, now])? == 0 {
+        return Ok(Err((StatusCode::CONFLICT, "pairing_already_used")));
+    }
+    let existing: Option<(String, Option<i64>)> = tx.query_row(
+        "SELECT subscription_id,revoked_at FROM devices WHERE installation_key=?1", [proof.key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let confirmed = proof.confirmed_name(name);
+    match existing {
+        Some((group, None)) if group == owner => {
+            tx.execute(
+                "UPDATE devices SET display_name=?1 WHERE installation_key=?2
+                 AND subscription_id=?3 AND revoked_at IS NULL
+                 AND ?1 IS NOT NULL AND display_name<>?1
+                 AND (?4 OR display_name IN ('Garlic Legacy','Garlic для Android','Garlic для Windows'))",
+                params![confirmed.or(proof.platform_name), proof.key, owner, confirmed.is_some()],
+            )?;
+        }
+        Some(_) => return Ok(Err((StatusCode::CONFLICT, "invalid_device_binding"))),
+        None => {
+            let allowed: bool = tx.query_row("SELECT device_limit IS NULL OR device_limit > (SELECT count(*) FROM devices WHERE subscription_id=?1 AND revoked_at IS NULL) FROM subscriptions WHERE id=?1", [&owner], |r| r.get(0))?;
+            if !allowed { return Ok(Err((StatusCode::CONFLICT, "device_limit_reached"))); }
+            tx.execute("INSERT INTO devices(installation_key,subscription_id,display_name,enrolled_at) VALUES(?1,?2,?3,?4)", params![proof.key, owner, confirmed.or(proof.platform_name).unwrap_or("Garlic Legacy"), now])?;
+        }
+    }
+    tx.commit()?;
+    Ok(Ok(proof.key))
+}
+
+pub(crate) async fn enroll_for_lease(user: Uuid, signed: String) -> Result<[u8; 32], Failure> {
+    let (wire, name) = signed.split_once('~').unwrap_or((&signed, ""));
+    let proof = verify(wire, LEASE_PREFIX, LEASE_DOMAIN)
+        .ok_or_else(|| Failure(StatusCode::UNAUTHORIZED, "invalid_device_proof".into()))?;
+    let name = name.to_string();
+    blocking(move || enroll(user, proof, &name)).await?
+        .map_err(|(status, message)| Failure(status, message.into()))
+}
+
+pub(crate) fn require_active_installation(user: Uuid, key: [u8; 32]) -> Result<(), SessionError> {
+    let path = std::env::var_os("GARLIC_SUBSCRIPTION_DB").ok_or("subscription registry unavailable")?;
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    let active = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices d JOIN account_aliases a ON a.subscription_id=d.subscription_id
+         WHERE a.legacy_user_id=?1 AND d.installation_key=?2 AND d.revoked_at IS NULL)",
+        params![user.to_string(), key], |row| row.get::<_, bool>(0),
+    )?;
+    if active { Ok(()) } else { Err(crate::devices::DeviceError::Revoked.into()) }
 }
 
 #[derive(Deserialize, Serialize)]

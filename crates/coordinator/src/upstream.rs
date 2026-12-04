@@ -95,6 +95,7 @@ impl AccountAuthority {
                 | "v1/infra/access"
                 | "v1/infra/maintenance"
                 | "v1/subscription/me"
+                | "v1/subscription/key"
                 | "v1/subscription/device/view"
                 | "v1/subscription/pair/approve"
                 | "v1/subscription/device/revoke"

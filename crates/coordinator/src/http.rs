@@ -1,5 +1,5 @@
 use crate::accounts::{now, AccountsService, SubscriptionExpired};
-use crate::devices::{DeviceError, DeviceStore};
+use crate::devices::{is_installation_lease, DeviceError, DeviceStore};
 use axum::{
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
@@ -36,6 +36,7 @@ pub async fn authority_headers(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let started = std::time::Instant::now();
     const ID: &str = "x-garlic-owner-id";
     const EPOCH: &str = "x-garlic-owner-epoch";
     // Use fixed stage names only. Request paths, credentials and headers may contain user data.
@@ -47,6 +48,9 @@ pub async fn authority_headers(
         "/v1/auth/device/claim" => Some("device_claim"),
         "/v1/auth/device/check" => Some("device_check"),
         "/v1/auth/device/renew" => Some("device_renew"),
+        "/v1/subscription/me" => Some("subscription"),
+        "/v1/auth/users" => Some("account_admin"),
+        p if p.starts_with("/v1/infra/") => Some("fleet_admin"),
         "/v1/infinity/streams" => Some("stream_open"),
         p if p.starts_with("/v1/exchange/") => Some("exchange_open"),
         _ => None,
@@ -67,11 +71,12 @@ pub async fn authority_headers(
     };
     if let Some(stage) = stage {
         let status = response.status();
-        if status.is_client_error() || status.is_server_error() {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if crate::services::record(stage, status, elapsed_ms) {
             if let Some(reason) = response.extensions().get::<garlic_relay_data::control::ErrorCode>() {
-                eprintln!("connection_failure stage={stage} status={} reason={reason:?}", status.as_u16());
+                eprintln!("request_sample stage={stage} status={} elapsed_ms={elapsed_ms} reason={reason:?}", status.as_u16());
             } else {
-                eprintln!("connection_failure stage={stage} status={}", status.as_u16());
+                eprintln!("request_sample stage={stage} status={} elapsed_ms={elapsed_ms}", status.as_u16());
             }
         }
     }
@@ -122,6 +127,7 @@ impl From<SessionError> for Failure {
                 match err {
                     DeviceError::Invalid => StatusCode::BAD_REQUEST,
                     DeviceError::InUse => StatusCode::CONFLICT,
+                    DeviceError::Revoked => StatusCode::FORBIDDEN,
                 },
                 err.to_string(),
             );
@@ -198,6 +204,7 @@ pub fn routes() -> Router<Shared> {
         .route("/v1/auth/login", post(login))
         .route("/v1/auth/me", get(me))
         .route("/v1/subscription/me", get(crate::subscriptions::me))
+        .route("/v1/subscription/key", post(crate::subscriptions::copy_key))
         .route("/v1/infra/access", get(crate::services::access))
         .route("/v1/infra/services", get(crate::services::list))
         .route("/v1/infra/stunnel", post(crate::services::stunnel))
@@ -288,7 +295,8 @@ pub(crate) fn profile(user: &User) -> Value {
 }
 
 async fn info(State(app): State<Shared>, headers: HeaderMap) -> Reply {
-    let mut data = json!({"version":1,"authority":app.accounts.owner,"max_window":1048576,"device_leases":app.require_device});
+    let mut data = json!({"version":1,"authority":app.accounts.owner,"max_window":1048576,"device_leases":app.require_device,
+        "installation_leases":app.authority.is_some() || std::env::var_os("GARLIC_SUBSCRIPTION_DB").is_some()});
     if let Ok(token) = bearer(&headers) {
         let token = token.to_owned();
         let local = app.clone();
@@ -390,25 +398,41 @@ async fn users(State(app): State<Shared>, headers: HeaderMap) -> Reply {
         return Ok(Json(remote.request("v1/auth/users", &token, None).await?));
     }
     Ok(Json(json!(
-        blocking(move || app.accounts.admin_users(&token)).await?
+        blocking(move || {
+            let mut list = app.accounts.admin_users(&token)?;
+            if let Some(path) = std::env::var_os("GARLIC_SUBSCRIPTION_DB") {
+                crate::subscriptions::admin_summaries(std::path::Path::new(&path), &mut list)?;
+            }
+            Ok(list)
+        }).await?
     )))
 }
 async fn manage(
     State(app): State<Shared>,
     headers: HeaderMap,
     Json(body): Json<crate::accounts::admin::Manage>,
-) -> Reply {
+) -> Result<Response, Failure> {
     let token = bearer(&headers)?.to_owned();
     if let Some(remote) = &app.authority {
-        return Ok(Json(
-            remote
-                .request("v1/auth/users", &token, Some(json!(body)))
-                .await?,
-        ));
+        let result = remote.request("v1/auth/users", &token, Some(json!(body))).await?;
+        return Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(result)).into_response());
     }
-    Ok(Json(
-        blocking(move || app.accounts.admin_manage(&token, body)).await?,
-    ))
+    let result = blocking(move || {
+        let mut result = app.accounts.admin_manage(&token, body)?;
+        if let Some(path) = std::env::var_os("GARLIC_SUBSCRIPTION_DB") {
+            let path = std::path::Path::new(&path);
+            if let Some(user) = result.get_mut("user") {
+                let id = user["user_id"].as_str().ok_or("missing managed account ID")?;
+                let name = user["username"].as_str().ok_or("missing managed account name")?;
+                crate::subscriptions::admin_provision(path, id, name)?;
+                crate::subscriptions::admin_summaries(path, std::slice::from_mut(user))?;
+            } else if let Some(users) = result["users"].as_array_mut() {
+                crate::subscriptions::admin_summaries(path, users)?;
+            }
+        }
+        Ok(result)
+    }).await?;
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
 }
 
 #[derive(Deserialize, serde::Serialize, Default)]
@@ -419,6 +443,8 @@ struct DeviceRequest {
     takeover: bool,
     #[serde(default)]
     token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installation_proof: Option<String>,
 }
 async fn claim(
     State(app): State<Shared>,
@@ -429,6 +455,25 @@ async fn claim(
     let local = app.clone();
     let auth = token.clone();
     let (user, _) = blocking(move || local.accounts.user(&auth)).await?;
+    if let Some(proof) = body.installation_proof.as_ref() {
+        if proof.len() > 350 {
+            return Err(Failure(StatusCode::BAD_REQUEST, "invalid_device_proof".into()));
+        }
+        if let Some(remote) = &app.authority {
+            return Ok(Json(remote.request("v1/auth/device/claim", &token, Some(json!(body))).await?));
+        }
+        let account = user.clone();
+        let authority = app.clone();
+        blocking(move || crate::subscriptions::require_share_subscription(&authority, &account)).await?;
+        let device = uuid::Uuid::parse_str(&body.device_id).ok().filter(|id| !id.is_nil())
+            .ok_or_else(|| Failure(StatusCode::BAD_REQUEST, "device_authorization_failed".into()))?;
+        let installation = crate::subscription_pairing::enroll_for_lease(user.id, proof.clone()).await?;
+        let lease = blocking(move || app.devices.claim_installation(user.id, device, installation)).await?;
+        return Ok(Json(json!(lease)));
+    }
+    if token.starts_with("gs_") || user.username.starts_with(crate::accounts::admin::SUBSCRIPTION_ACCOUNT_PREFIX) {
+        return Err(Failure(StatusCode::FORBIDDEN, "installation_proof_required".into()));
+    }
     if user.role == garlic_relay_data::control::Role::Admin {
         let id = uuid::Uuid::parse_str(&body.device_id).ok().filter(|id| !id.is_nil())
             .ok_or_else(|| Failure(StatusCode::BAD_REQUEST, "device_authorization_failed".into()))?;
@@ -453,8 +498,12 @@ pub async fn check_lease(
     user: &User,
     device: &str,
 ) -> Result<(), Failure> {
-    if user.role == garlic_relay_data::control::Role::Admin
-        || (!app.require_device && device.is_empty())
+    let installation = is_installation_lease(device);
+    if !installation && (token.starts_with("gs_") || user.username.starts_with(crate::accounts::admin::SUBSCRIPTION_ACCOUNT_PREFIX)) {
+        return Err(Failure(StatusCode::FORBIDDEN, "installation_proof_required".into()));
+    }
+    if !installation && (user.role == garlic_relay_data::control::Role::Admin
+        || (!app.require_device && device.is_empty()))
     {
         return Ok(());
     }
@@ -463,9 +512,17 @@ pub async fn check_lease(
             .request("v1/auth/device/check", token, Some(json!({"token":device})))
             .await?;
     } else {
-        let id = user.id;
+        let user = user.clone();
         let device = device.to_owned();
-        blocking(move || app.devices.valid(id, &device)).await?;
+        blocking(move || {
+            if installation {
+                let key = app.devices.installation(user.id, &device)?;
+                crate::subscription_pairing::require_active_installation(user.id, key)?;
+                crate::subscriptions::require_share_subscription(&app, &user)
+            } else {
+                app.devices.valid(user.id, &device)
+            }
+        }).await?;
     }
     Ok(())
 }
@@ -505,7 +562,8 @@ async fn update_device(
     let local = app.clone();
     let auth = token.clone();
     let (user, _) = blocking(move || local.accounts.user(&auth)).await?;
-    if user.role == garlic_relay_data::control::Role::Admin {
+    let installation = is_installation_lease(&body.token);
+    if !installation && user.role == garlic_relay_data::control::Role::Admin {
         return Ok(Json(json!({"ok":true})));
     }
     if let Some(remote) = &app.authority {
@@ -524,7 +582,16 @@ async fn update_device(
         ));
     }
     blocking(move || {
-        app.devices.update(user.id, &body.token, release)
+        if installation {
+            if !release {
+                let key = app.devices.installation(user.id, &body.token)?;
+                crate::subscription_pairing::require_active_installation(user.id, key)?;
+                crate::subscriptions::require_share_subscription(&app, &user)?;
+            }
+            app.devices.update_installation(user.id, &body.token, release)
+        } else {
+            app.devices.update(user.id, &body.token, release)
+        }
     })
     .await?;
     Ok(Json(json!({"ok":true})))

@@ -64,9 +64,36 @@ def verify(bins, systemd=False):
                 else:
                     raise AssertionError("unauthorized server management read succeeded")
         assert request("/v1/infra/access", token=admin)["manage_servers"] is True
-        services = request("/v1/infra/services", token=admin)["services"]
+        inventory = request("/v1/infra/services", token=admin)
+        services = inventory["services"]
         assert any(row["name"] == "coordinator" and row["state"] == "active" for row in services)
         print("PASS server management access and service inventory: anonymous 401, user 403, admin 200")
+        users = "/v1/auth/users"
+        create = {"action": "create", "username": "new subscriber"}
+        for token, status in ((None, 401), (user, 403)):
+            for body in (None, create, {"action": "remove", "username": "owner"}):
+                try:
+                    request(users, body, token)
+                except HTTPError as error:
+                    assert error.code == status, error.code
+                else:
+                    raise AssertionError("unauthorized user management succeeded")
+        created = request(users, create, admin)
+        subscriber = created["token"]
+        assert created["user"]["device_limit"] == 5
+        assert request("/v1/subscription/me", token=subscriber)["device_limit"] == 5
+        assert any(row["username"] == create["username"] and row["device_limit"] == 5 for row in request(users, token=admin))
+        request(users, {"action": "remove", "username": create["username"]}, admin)
+        try:
+            request("/v1/auth/me", token=subscriber)
+        except HTTPError as error:
+            assert error.code == 401, error.code
+        else:
+            raise AssertionError("deleted account key still works")
+        diagnostics = request("/v1/infra/services", token=admin)["diagnostics"]
+        account = next(stage for stage in diagnostics["stages"] if stage["stage"] == "account_admin")
+        assert account["client_errors"] >= 6 and account["server_errors"] == 0
+        print("PASS admin creates a five-device subscription, removes it, and sees aggregated authorization failures")
         if systemd:
             check_systemd(request, admin)
         change = "/v1/infra/maintenance"

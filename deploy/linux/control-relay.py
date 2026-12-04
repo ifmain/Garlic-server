@@ -10,7 +10,7 @@ GET = {"/v1/subscription/me", "/v1/infra/users/sync", "/v1/network", "/v1/auth/i
        "/v1/infra/access", "/v1/auth/users", "/health"}
 POST = {"/v1/subscription/device/view", "/v1/subscription/device/revoke", "/v1/subscription/pair/approve", "/v1/infra/challenge", "/v1/infra/prove", "/v1/infra/network/register",
         "/v1/infra/network/observation", "/v1/admin/network/policy", "/v1/auth/users",
-        "/v1/infra/maintenance", "/v1/auth/login", "/v1/auth/logout",
+        "/v1/infra/maintenance", "/v1/subscription/key", "/v1/auth/login", "/v1/auth/logout",
         *("/v1/auth/device/" + name for name in ("claim", "check", "renew", "release"))}
 
 
