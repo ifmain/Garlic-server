@@ -9,3 +9,4 @@ key = @PRIVATE_KEY@
 CAfile = @TRUSTED_CA@
 verifyChain = yes
 checkHost = @PEER_DNS_NAME@
+sslVersionMin = TLSv1.2

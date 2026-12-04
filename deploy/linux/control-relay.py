@@ -6,9 +6,11 @@ import ipaddress
 import ssl
 import threading
 
-GET = {"/v1/subscription/me", "/v1/infra/users/sync", "/v1/network", "/v1/auth/info", "/health"}
+GET = {"/v1/subscription/me", "/v1/infra/users/sync", "/v1/network", "/v1/auth/info",
+       "/v1/infra/access", "/v1/auth/users", "/health"}
 POST = {"/v1/subscription/device/view", "/v1/subscription/device/revoke", "/v1/subscription/pair/approve", "/v1/infra/challenge", "/v1/infra/prove", "/v1/infra/network/register",
         "/v1/infra/network/observation", "/v1/admin/network/policy", "/v1/auth/users",
+        "/v1/infra/maintenance", "/v1/auth/login", "/v1/auth/logout",
         *("/v1/auth/device/" + name for name in ("claim", "check", "renew", "release"))}
 
 
@@ -25,7 +27,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         sizes = self.headers.get_all("Content-Length", [])
-        if self.headers.get("Transfer-Encoding") or len(sizes) > 1:
+        credentials = self.headers.get_all("Authorization", [])
+        if self.headers.get_all("Transfer-Encoding", []) or len(sizes) > 1 or len(credentials) > 1:
             self.send_error(400)
             return
         size = sizes[0] if sizes else "0"
@@ -37,8 +40,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         headers = {"Content-Type": "application/json", "Connection": "close"}
-        if "Authorization" in self.headers:
-            headers["Authorization"] = self.headers["Authorization"]
+        if credentials:
+            headers["Authorization"] = credentials[0]
         conn = http.client.HTTPSConnection(self.server.upstream, self.server.port,
                                            context=self.server.client_tls, timeout=5)
         try:
@@ -91,8 +94,10 @@ def main():
         server.peers = {str(ip) for ip in args.allow}
         server.slots = threading.BoundedSemaphore(32)
         server.server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.server_tls.minimum_version = ssl.TLSVersion.TLSv1_2
         server.server_tls.load_cert_chain(args.cert, args.key)
         server.client_tls = ssl.create_default_context(cafile=args.ca)
+        server.client_tls.minimum_version = ssl.TLSVersion.TLSv1_2
         server.upstream, server.port = str(args.upstream), args.upstream_port
         server.serve_forever()
 

@@ -7,6 +7,7 @@
 ```sh
 rustup target add x86_64-unknown-linux-musl
 cargo build --locked --release --target x86_64-unknown-linux-musl -p garlic-coordinator --bin garlic-server --bin garlic-auth
+cargo build --locked --release --target x86_64-unknown-linux-musl -p garlic-registry --bin registry-snapshot
 # Set the intended Debian package version before packaging, e.g. 0.9.24-1.
 : "${GARLIC_DEB_VERSION:?set the Debian package version}"
 python3 deploy/linux/package_deb.py target/x86_64-unknown-linux-musl/release \
@@ -15,7 +16,7 @@ dpkg-deb --info "dist/garlic-server_${GARLIC_DEB_VERSION}_amd64.deb"
 sudo apt install "./dist/garlic-server_${GARLIC_DEB_VERSION}_amd64.deb"
 ```
 
-Пакет устанавливает `garlic-server`, `garlic-auth`, пользовательские юниты systemd и образцы настроек в `/usr/share/garlic-server/examples`. Службы запускает администратор после настройки.
+Пакет устанавливает `garlic-server`, `garlic-auth`, `registry-snapshot`, пользовательские юниты systemd и образцы настроек в `/usr/share/garlic-server/examples`. Службы запускает администратор после настройки.
 
 Build and package using the same clean, pinned server checkout. The package
 contains its source revision and hashes of the packaged binaries at
@@ -99,3 +100,13 @@ First-time users should enter the enrollment host as their initial server. A fre
 Install the Garlic Debian package with apt so it resolves the stunnel4 dependency. As the Garlic service user, create ~/.config/garlic/stunnel with mode 0700. Restore the node certificate, private key and trusted CA from the owner's backup. Keep private keys at mode 0600. The archive's examples directory contains stunnel-entry.conf.example and stunnel-exit.conf.example. Use the template for the role on this node and save the rendered configuration as ~/.config/garlic/stunnel/PEER.conf, replacing PEER with the link name.
 
 On the entry side, listen on loopback and set DESTINATION to the peer's TLS listener. On the exit side, bind the designated inter-node address and set DESTINATION to the intended local Garlic service. PEER_DNS_NAME is the DNS subject alternative name on the other node's certificate. Set all file paths to absolute paths. Each peer uses its own key. Once both peer configurations and credentials are restored, run systemctl --user daemon-reload and systemctl --user enable --now garlic-stunnel@PEER.service. Check traffic across the link before returning that node to service.
+
+The t1-exit and t2-exit entry profiles can be managed through Garlic. Set GARLIC_STUNNEL_PROFILE to the local profile name in the coordinator environment. The coordinator can start and stop that specific user service.
+
+To send TrustTunnel through Stunnel, include data and control sections in the entry and exit configurations. Bind both Stunnel listeners on the entry to loopback. Keep the inner TLS connection to the named exit intact. Set GARLIC_TRUST_FORWARD_DESTINATION=127.0.0.1:29445 in ~/.config/garlic/trust-forward-9445.env for data and GARLIC_TRUST_FORWARD_DESTINATION=127.0.0.1:29446 in ~/.config/garlic/trust-forward-8443.env for control. Start the two garlic-trust socket units after verifying both Stunnel sections.
+
+## Восстановление публикации статусов серверов
+
+На узле, у которого есть право записи в реестр подписок, установите `python3-boto3` и восстановите `~/garlic/registry` из закрытой резервной копии. Для публикации нужны `subscriptions.sqlite`, `snapshot-recipient.json`, `snapshot-signing.seed` и `s3-sync.json`. Оставьте ключи и данные доступными только служебному пользователю. Укажите эту базу в `GARLIC_SUBSCRIPTION_DB`.
+
+Выполните `systemctl --user daemon-reload` и `systemctl --user start garlic-registry-sync.service`. Проверьте успешный запуск и наличие `node_status` в выданных клиентам разрешениях на скачивание. Если всё прошло, включите обновление минутным таймером `systemctl --user enable --now garlic-registry-sync.timer`. Последний зашифрованный статус копируется в `~/garlic/registry-backup/node-status.age`.

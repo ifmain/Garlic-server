@@ -200,6 +200,7 @@ pub fn routes() -> Router<Shared> {
         .route("/v1/subscription/me", get(crate::subscriptions::me))
         .route("/v1/infra/access", get(crate::services::access))
         .route("/v1/infra/services", get(crate::services::list))
+        .route("/v1/infra/stunnel", post(crate::services::stunnel))
         .route("/v1/infra/maintenance", post(crate::subscriptions::set_maintenance))
         .route("/v1/subscription/device/view", post(crate::subscription_pairing::device_view))
         .route("/v1/subscription/pair/approve", post(crate::subscription_pairing::approve))
@@ -452,7 +453,9 @@ pub async fn check_lease(
     user: &User,
     device: &str,
 ) -> Result<(), Failure> {
-    if !app.require_device || user.role == garlic_relay_data::control::Role::Admin {
+    if user.role == garlic_relay_data::control::Role::Admin
+        || (!app.require_device && device.is_empty())
+    {
         return Ok(());
     }
     if let Some(remote) = &app.authority {

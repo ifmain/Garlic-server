@@ -30,7 +30,8 @@ def replace(path, data):
             stage.unlink(missing_ok=True)
 
 
-def sync(base, s3, bucket, publisher, now=time.time):
+def sync(base, s3, bucket, publisher, now=time.time, *, exporter=None):
+    exporter = exporter or base / "registry-snapshot"
     backup = base.parent / "registry-backup"
     backup.mkdir(mode=0o700, exist_ok=True)
     state_path = base / "s3-sync-state.json"
@@ -69,7 +70,7 @@ def sync(base, s3, bucket, publisher, now=time.time):
                 tmp = Path(folder)
                 source = tmp / "registry.sqlite"
                 source.write_bytes(image)
-                cmd = [base / "registry-snapshot"]
+                cmd = [exporter]
                 args = [source, scope, cfg["recipient"], base / "snapshot-signing.seed"]
                 out = tmp / "objects"
                 pin = subprocess.check_output(cmd+["export",*args,out]).decode().strip()
@@ -136,4 +137,5 @@ if __name__ == "__main__":
                      region_name="ru-central1").client("s3",endpoint_url="https://storage.yandexcloud.net",
                      config=Config(signature_version="s3v4",connect_timeout=8,read_timeout=30,
                                    retries={"total_max_attempts":3}))
-    print(sync(directory, client, cfg["bucket"], cfg["publisher"]))
+    print(sync(directory, client, cfg["bucket"], cfg["publisher"],
+               exporter=os.environ.get("GARLIC_REGISTRY_SNAPSHOT_TOOL")))

@@ -2,5 +2,7 @@
 Description=Garlic TrustTunnel ingress to the German exit on port %i
 
 [Service]
-ExecStart=/usr/lib/systemd/systemd-socket-proxyd s1.cs2u.ru:%i
+Environment=GARLIC_TRUST_FORWARD_DESTINATION=s1.cs2u.ru:%i
+EnvironmentFile=-%h/.config/garlic/trust-forward-%i.env
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd ${GARLIC_TRUST_FORWARD_DESTINATION}
 NoNewPrivileges=yes

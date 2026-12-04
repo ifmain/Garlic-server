@@ -50,8 +50,10 @@ class ReleasePackaging(unittest.TestCase):
         self.binaries.mkdir()
         self.server = elf()
         self.auth = self.server[:-1] + b"\x01"
+        self.snapshot = self.server[:-1] + b"\x02"
         (self.binaries / "garlic-server").write_bytes(self.server)
         (self.binaries / "garlic-auth").write_bytes(self.auth)
+        (self.binaries / "registry-snapshot").write_bytes(self.snapshot)
 
     def checkout(self, _root, *args):
         if args[:2] == ("rev-parse", "--verify"):
@@ -76,6 +78,7 @@ class ReleasePackaging(unittest.TestCase):
         self.assertEqual(manifest["input_sha256"], {
             "garlic-server": hashlib.sha256(self.server).hexdigest(),
             "garlic-auth": hashlib.sha256(self.auth).hexdigest(),
+            "registry-snapshot": hashlib.sha256(self.snapshot).hexdigest(),
         })
         ar = members(binary)
         self.assertEqual(ar["debian-binary"], b"2.0\n")
@@ -83,6 +86,7 @@ class ReleasePackaging(unittest.TestCase):
             metadata = control.extractfile("./control").read()
             self.assertIn(b"\nVersion: 0.9.24-1\n", metadata)
             self.assertIn(b"\nDepends: stunnel4\n", metadata)
+            self.assertIn(b"\nSuggests: python3, python3-boto3\n", metadata)
         with tarfile.open(fileobj=io.BytesIO(ar["data.tar.gz"])) as data:
             self.assertEqual(data.extractfile("./usr/bin/garlic-server").read(), self.server)
             self.assertEqual(data.getmember("./usr/bin/garlic-server").mode, 0o755)
@@ -93,6 +97,9 @@ class ReleasePackaging(unittest.TestCase):
             for name in ("stunnel-entry.conf.example", "stunnel-exit.conf.example", "trusttunnel.env.example"):
                 self.assertIn("./usr/share/doc/garlic-server/examples/" + name, data.getnames())
             self.assertIn("./usr/lib/systemd/user/garlic-stunnel@.service", data.getnames())
+            for suffix in ("service", "timer"):
+                self.assertIn(f"./usr/lib/systemd/user/garlic-registry-sync.{suffix}", data.getnames())
+            self.assertIn("./usr/share/garlic-server/authority/sync_authority.py", data.getnames())
             embedded = json.load(data.extractfile("./usr/share/doc/garlic-server/build-provenance.json"))
             for member in data.getmembers():
                 name = member.name

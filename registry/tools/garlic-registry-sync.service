@@ -6,7 +6,8 @@ Type=oneshot
 WorkingDirectory=%h/garlic/registry
 Environment=PYTHONPATH=%h/garlic/registry/sync-sdk
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/usr/bin/python3 %h/garlic/registry/sync_authority.py
+Environment=GARLIC_REGISTRY_SNAPSHOT_TOOL=/usr/bin/registry-snapshot
+ExecStart=/usr/bin/python3 /usr/share/garlic-server/authority/sync_authority.py
 UMask=0077
 TimeoutStartSec=10min
 NoNewPrivileges=yes

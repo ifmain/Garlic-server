@@ -170,6 +170,18 @@ impl AccountsService {
                 }
                 _ => return Err(operator::invalid()),
             };
+            let removes_admin = matches!(
+                &change,
+                operator::Change::Enabled(false) | operator::Change::Remove
+                    | operator::Change::Role(Role::Client)
+            );
+            if removes_admin
+                && db.users.values().any(|u| u.username == *name && u.role == Role::Admin && u.enabled)
+                && !db.users.values().any(|u| u.username != *name && u.role == Role::Admin
+                    && u.enabled && eligible(u, now()))
+            {
+                return Err(operator::invalid());
+            }
             operator::apply(db, name, change)?;
             out["users"] = json!(rows(db));
             Ok(Ok(out))

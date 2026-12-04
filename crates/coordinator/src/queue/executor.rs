@@ -346,7 +346,19 @@ pub fn run(endpoint: NodeEndpoint, stop: Arc<AtomicBool>) -> Result<(), SessionE
                     let (pool, target, stop) = (&pool, &target, &stop);
                     *slot = Some(group.spawn(move || {
                         if let Err(e) = pool.channel(index, target, stop) {
-                            eprintln!("Task worker disconnected: {e}");
+                            let status = e.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status);
+                            if status.is_some_and(|status| matches!(status.as_u16(), 409 | 429)) {
+                                eprintln!("Task channel temporarily unavailable (HTTP {})", status.unwrap().as_u16());
+                                let wait = 50 + (index * 7) % 70;
+                                for _ in 0..wait {
+                                    if stop.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(200));
+                                }
+                            } else {
+                                eprintln!("Task worker disconnected: {e}");
+                            }
                         }
                     }));
                 }

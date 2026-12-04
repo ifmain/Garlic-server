@@ -31,7 +31,57 @@ pub(crate) async fn list(State(app): State<Shared>, headers: HeaderMap) -> Resul
     };
     #[cfg(not(target_os = "linux"))]
     let services = vec![coordinator];
-    Ok(Json(json!({"name":app.service_name,"services":services,"device_leases":app.require_device})))
+    let profile = configured_stunnel();
+    let active = profile.is_some_and(|profile| services.iter().any(|row| {
+        row["name"] == format!("garlic-stunnel@{profile}.service") && row["state"] == "active"
+    }));
+    Ok(Json(json!({
+        "name":app.service_name, "services":services, "device_leases":app.require_device,
+        "stunnel":profile.map(|profile| json!({"profile":profile,"active":active})),
+    })))
+}
+
+fn configured_stunnel() -> Option<&'static str> {
+    match std::env::var("GARLIC_STUNNEL_PROFILE").as_deref() {
+        Ok("t1-exit") => Some("t1-exit"),
+        Ok("t2-exit") => Some("t2-exit"),
+        _ => None,
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct StunnelChange {
+    profile: String,
+    enabled: bool,
+}
+
+pub(crate) async fn stunnel(
+    State(app): State<Shared>, headers: HeaderMap, Json(change): Json<StunnelChange>,
+) -> Result<Json<Value>, Failure> {
+    check(&app, &headers).await?;
+    let profile = configured_stunnel().filter(|profile| *profile == change.profile)
+        .ok_or_else(|| Failure(StatusCode::NOT_FOUND, "stunnel_profile_unavailable".into()))?;
+    change_stunnel(profile, change.enabled).await?;
+    Ok(Json(json!({"profile":profile,"active":change.enabled})))
+}
+
+#[cfg(target_os = "linux")]
+async fn change_stunnel(profile: &str, enabled: bool) -> Result<(), Failure> {
+    use std::{process::Stdio, time::Duration};
+    let unit = format!("garlic-stunnel@{profile}.service");
+    let mut cmd = tokio::process::Command::new("/usr/bin/systemctl");
+    cmd.args(["--user", "--no-ask-password", if enabled {"start"} else {"stop"}, &unit])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    if tokio::time::timeout(Duration::from_secs(8), cmd.status()).await
+        .is_ok_and(|result| result.is_ok_and(|status| status.success())) {
+        return Ok(());
+    }
+    Err(Failure(StatusCode::SERVICE_UNAVAILABLE, "stunnel_change_failed".into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn change_stunnel(_: &str, _: bool) -> Result<(), Failure> {
+    Err(Failure(StatusCode::SERVICE_UNAVAILABLE, "stunnel_change_failed".into()))
 }
 
 #[cfg(target_os = "linux")]

@@ -92,6 +92,8 @@ impl AccountAuthority {
         if !matches!(
             path,
             "v1/auth/users"
+                | "v1/infra/access"
+                | "v1/infra/maintenance"
                 | "v1/subscription/me"
                 | "v1/subscription/device/view"
                 | "v1/subscription/pair/approve"

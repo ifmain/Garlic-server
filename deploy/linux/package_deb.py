@@ -15,7 +15,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = "x86_64-unknown-linux-musl"
-BINARIES = ("garlic-server", "garlic-auth")
+BINARIES = ("garlic-server", "garlic-auth", "registry-snapshot")
 
 
 def deb_version(value):
@@ -131,6 +131,12 @@ def package(binaries, version, revision, root):
     ):
         for name in names:
             entries.append((f"{directory}/{name}", git(root, "show", f"{revision}:deploy/linux/{name}"), 0o644))
+    for suffix in ("service", "timer"):
+        unit = f"garlic-registry-sync.{suffix}"
+        entries.append((f"usr/lib/systemd/user/{unit}",
+                        git(root, "show", f"{revision}:registry/tools/{unit}"), 0o644))
+    entries.append(("usr/share/garlic-server/authority/sync_authority.py",
+                    git(root, "show", f"{revision}:registry/tools/sync_authority.py"), 0o644))
     provenance = {
         "schema": 1,
         "package": "garlic-server",
@@ -148,7 +154,8 @@ def package(binaries, version, revision, root):
                 for name, content, mode in entries if name.startswith("usr/share/doc/garlic-server/")]
     control = (f"Package: garlic-server\nVersion: {version}\nArchitecture: amd64\n"
                "Maintainer: Garlic <222815311+ifmain@users.noreply.github.com>\n"
-               "Depends: stunnel4\nSection: net\nPriority: optional\nDescription: Garlic server and account administration tools\n")
+               "Depends: stunnel4\nSuggests: python3, python3-boto3\n"
+               "Section: net\nPriority: optional\nDescription: Garlic server and account administration tools\n")
     data = io.BytesIO()
     data.write(b"!<arch>\n")
     for name, payload in (
