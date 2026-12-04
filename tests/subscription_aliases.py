@@ -143,19 +143,30 @@ def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
         reject("/v1/subscription/pair/approve", {"code": "unused", "name": "Fixture"}, paired_token, 403, "subscription_key_required")
         reject("/v1/subscription/device/revoke", {"device_id": device_keys[2].hex()}, paired_token, 403, "subscription_key_required")
         reject(device_path, dict(read_proof(installations[0]), login=True), None, 401, "invalid_device_proof")
-        # A second installation in the same subscription uses a different alias
-        # and cannot replace the first connection as a side effect of signing in.
+        # A second installation, including an old client using the same account,
+        # can connect alongside the first one.
         second_phone = Ed25519PrivateKey.generate()
-        registration = claim(second_phone)
-        reject("/v1/auth/device/claim", registration, keys[1], 409, "device_in_use")
-        assert request("/v1/auth/device/check", {"token": lease}, paired_token) == {"ok": True}
-        switch = dict(claim(second_phone), takeover=True)
-        second_lease = request("/v1/auth/device/claim", switch, keys[1])["token"]
-        reject("/v1/auth/device/check", {"token": lease}, paired_token, 409, "device_in_use")
-        assert request("/v1/auth/device/check", {"token": second_lease}, keys[1]) == {"ok": True}
-        request("/v1/auth/device/release", {"token": second_lease}, keys[1])
+        second_lease = request("/v1/auth/device/claim", claim(second_phone), keys[1])["token"]
+        legacy_tokens = [
+            request("/v1/auth/device/claim", {"device_id": str(uuid.uuid4()), "takeover": True}, keys[1])["token"]
+            for _ in range(2)
+        ]
+        second_renewed = request("/v1/auth/device/claim", dict(claim(second_phone), takeover=True), keys[1])["token"]
+        for token, account in [(lease, paired_token)] + [(value, keys[1]) for value in (second_lease, second_renewed, *legacy_tokens)]:
+            assert request("/v1/auth/device/check", {"token": token}, account) == {"ok": True}
+            assert request("/v1/auth/device/renew", {"token": token}, account) == {"ok": True}
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE subscriptions SET device_limit=2 WHERE id=?", [first_scope])
+        reject("/v1/auth/device/claim", claim(Ed25519PrivateKey.generate()), keys[1], 409, "device_limit_reached")
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE subscriptions SET device_limit=5 WHERE id=?", [first_scope])
+        request("/v1/auth/device/release", {"token": legacy_tokens[0]}, keys[1])
+        reject("/v1/auth/device/check", {"token": legacy_tokens[0]}, keys[1], 409, "device_in_use")
+        assert request("/v1/auth/device/check", {"token": legacy_tokens[1]}, keys[1]) == {"ok": True}
         request("/v1/subscription/device/revoke", {"device_id": second_phone.public_key().public_bytes_raw().hex()}, keys[1])
-        lease = request("/v1/auth/device/claim", claim(installations[0]), paired_token)["token"]
+        reject("/v1/auth/device/check", {"token": second_lease}, keys[1], 403, "device_not_authorized")
+        reject("/v1/auth/device/renew", {"token": second_renewed}, keys[1], 403, "device_not_authorized")
+        assert request("/v1/auth/device/check", {"token": lease}, paired_token) == {"ok": True}
         grants[first_scope]["expires_at"] = 1
         grantfile.write_text(json.dumps({uuid.UUID(scope).hex: grant for scope, grant in grants.items()}))
         assert request(path,token=keys[0]) == a

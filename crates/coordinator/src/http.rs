@@ -502,10 +502,7 @@ async fn claim(
         let installation = crate::subscription_pairing::enroll_for_lease(
             user.id, proof.clone(), crate::accounts::paired_device(&token, &session)?,
         ).await?;
-        let lease = blocking(move || {
-            let group = crate::subscription_pairing::lease_group(user.id)?.ok_or(DeviceError::Revoked)?;
-            app.devices.claim_installation(user.id, device, installation, &group, body.takeover)
-        }).await?;
+        let lease = blocking(move || app.devices.claim_installation(user.id, device, installation)).await?;
         return Ok(Json(json!(lease)));
     }
     if token.starts_with("gs_") || token.starts_with("gp_") || user.username.starts_with(crate::accounts::admin::SUBSCRIPTION_ACCOUNT_PREFIX) {
@@ -523,11 +520,7 @@ async fn claim(
                 .await?,
         ));
     }
-    let lease = blocking(move || {
-        let group = crate::subscription_pairing::lease_group(user.id)?;
-        app.devices.claim_legacy(user.id, &body.device_id, body.takeover, group.as_ref())
-    })
-    .await?;
+    let lease = blocking(move || app.devices.claim(user.id, &body.device_id)).await?;
     Ok(Json(json!(lease)))
 }
 pub async fn check_lease(
@@ -553,8 +546,7 @@ pub async fn check_lease(
         let legacy_exempt = !app.require_device
             && (device.is_empty() || user.role == garlic_relay_data::control::Role::Admin);
         blocking(move || {
-            let group = crate::subscription_pairing::lease_group(user.id)?;
-            if let Some(key) = app.devices.installation(user.id, &device, !legacy_exempt, group.as_ref())? {
+            if let Some(key) = app.devices.installation(user.id, &device, !legacy_exempt)? {
                 if auth.starts_with("gp_") {
                     let (_, session) = app.accounts.user(&auth)?;
                     if crate::accounts::paired_device(&auth, &session)? != Some(key) {
@@ -621,8 +613,7 @@ async fn update_device(
         ));
     }
     blocking(move || {
-        let group = crate::subscription_pairing::lease_group(user.id)?;
-        if let Some(key) = app.devices.installation(user.id, &body.token, false, group.as_ref())? {
+        if let Some(key) = app.devices.installation(user.id, &body.token, false)? {
             if crate::accounts::paired_device(&token, &session)?.is_some_and(|expected| key != expected) {
                 return Err(crate::devices::DeviceError::Revoked.into());
             }
@@ -637,7 +628,7 @@ async fn update_device(
             Ok(())
         } else {
             if !release {
-                app.devices.installation(user.id, &body.token, true, group.as_ref())?;
+                app.devices.installation(user.id, &body.token, true)?;
             }
             app.devices.update(user.id, &body.token, release)
         }

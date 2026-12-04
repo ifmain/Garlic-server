@@ -176,23 +176,6 @@ pub(crate) fn require_active_installation(user: Uuid, key: [u8; 32]) -> Result<(
     if active { Ok(()) } else { Err(crate::devices::DeviceError::Revoked.into()) }
 }
 
-pub(crate) fn lease_group(user: Uuid) -> Result<Option<crate::devices::LeaseGroup>, SessionError> {
-    let Some(path) = std::env::var_os("GARLIC_SUBSCRIPTION_DB") else { return Ok(None); };
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(std::time::Duration::from_secs(2))?;
-    let tx = db.transaction()?;
-    let Some(scope) = tx.query_row("SELECT subscription_id FROM account_aliases WHERE legacy_user_id=?1",
-        [user.to_string()], |row| row.get::<_, String>(0)).optional()? else { return Ok(None); };
-    let mut users = tx.prepare("SELECT legacy_user_id FROM account_aliases WHERE subscription_id=?1")?;
-    let mut active = tx.prepare("SELECT installation_key FROM devices WHERE subscription_id=?1 AND revoked_at IS NULL")?;
-    let mut aliases = Vec::new();
-    for row in users.query_map([&scope], |row| row.get::<_, String>(0))? {
-        aliases.push(Uuid::parse_str(&row?)?);
-    }
-    let keys = active.query_map([&scope], |row| row.get::<_, [u8; 32]>(0))?.collect::<Result<Vec<_>, _>>()?;
-    Ok(Some(crate::devices::LeaseGroup { users: aliases, active: keys }))
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DeviceRead {
