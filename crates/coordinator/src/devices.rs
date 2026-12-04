@@ -35,6 +35,25 @@ struct InstallationLease {
     expires_at: u64,
 }
 
+pub(crate) struct LeaseGroup {
+    pub users: Vec<Uuid>,
+    pub active: Vec<[u8; 32]>,
+}
+
+impl LeaseGroup {
+    fn includes(&self, user: Uuid) -> bool { self.users.contains(&user) }
+
+    fn current_installation(&self, state: &Devices, time: u64) -> Option<[u8; 32]> {
+        state.installation_leases.values()
+            .filter(|lease| self.includes(lease.user) && lease.expires_at > time && self.active.contains(&lease.installation))
+            .map(|lease| lease.installation).min()
+    }
+
+    fn legacy_active(&self, state: &Devices, time: u64) -> bool {
+        self.users.iter().any(|id| state.leases.get(id).is_some_and(|lease| lease.expires_at > time))
+    }
+}
+
 const INSTALLATION_LEASE_PREFIX: &str = "gd_";
 
 pub(crate) fn is_installation_lease(token: &str) -> bool {
@@ -77,6 +96,12 @@ impl DeviceStore {
     }
 
     pub fn claim(&self, user: Uuid, device: &str, takeover: bool) -> Result<Claimed, SessionError> {
+        self.claim_legacy(user, device, takeover, None)
+    }
+
+    pub(crate) fn claim_legacy(
+        &self, user: Uuid, device: &str, takeover: bool, group: Option<&LeaseGroup>,
+    ) -> Result<Claimed, SessionError> {
         let device = Uuid::parse_str(device)
             .ok()
             .filter(|id| !id.is_nil())
@@ -88,10 +113,17 @@ impl DeviceStore {
             |state| {
                 let time = now();
                 let previous = state.leases.get(&user);
-                if previous.is_some_and(|l| l.expires_at > time) && !takeover {
+                if !takeover && (previous.is_some_and(|l| l.expires_at > time)
+                    || group.is_some_and(|group| group.legacy_active(state, time)
+                        || group.current_installation(state, time).is_some()))
+                {
                     return Err(DeviceError::InUse.into());
                 }
                 let generation = previous.map_or(1, |l| l.generation.saturating_add(1));
+                if let Some(group) = group {
+                    state.leases.retain(|id, _| !group.includes(*id));
+                    state.installation_leases.retain(|_, lease| !group.includes(lease.user));
+                }
                 let token = random_secret("")?;
                 let expires_at = time + 60;
                 state.leases.insert(
@@ -136,10 +168,24 @@ impl DeviceStore {
         user: Uuid,
         device: Uuid,
         installation: [u8; 32],
+        group: &LeaseGroup,
+        takeover: bool,
     ) -> Result<Claimed, SessionError> {
         files::edit_or_create(&self.path, || Ok(Devices::default()), |state| {
             let time = now();
+            if !group.active.contains(&installation) {
+                return Err(DeviceError::Revoked.into());
+            }
             state.installation_leases.retain(|_, lease| lease.expires_at > time);
+            if !takeover && (group.legacy_active(state, time) || group.current_installation(state, time)
+                .is_some_and(|other| other != installation))
+            {
+                return Err(DeviceError::InUse.into());
+            }
+            if takeover {
+                state.leases.retain(|id, _| !group.includes(*id));
+                state.installation_leases.retain(|_, lease| !group.includes(lease.user) || lease.installation == installation);
+            }
             let token = random_secret(INSTALLATION_LEASE_PREFIX)?;
             let expires_at = time + 60;
             state.installation_leases.insert(token_hash(&token), InstallationLease {
@@ -156,6 +202,7 @@ impl DeviceStore {
         user: Uuid,
         token: &str,
         require_legacy: bool,
+        group: Option<&LeaseGroup>,
     ) -> Result<Option<[u8; 32]>, SessionError> {
         let state: Devices = match files::read(&self.path) {
             Ok(state) => state,
@@ -166,10 +213,23 @@ impl DeviceStore {
         let hash = token_hash(token);
         let time = now();
         match state.installation_leases.get(&hash) {
-            Some(lease) if lease.user == user && lease.expires_at > time => Ok(Some(lease.installation)),
+            Some(lease) if lease.user == user && lease.expires_at > time => {
+                if let Some(group) = group {
+                    if !group.active.contains(&lease.installation) { return Err(DeviceError::Revoked.into()); }
+                    if group.legacy_active(&state, time)
+                        || group.current_installation(&state, time) != Some(lease.installation)
+                    {
+                        return Err(DeviceError::InUse.into());
+                    }
+                }
+                Ok(Some(lease.installation))
+            }
             None if !is_installation_lease(token)
                 && (!require_legacy || state.leases.get(&user)
-                    .is_some_and(|lease| lease.token_hash == hash && lease.expires_at > time)) => Ok(None),
+                    .is_some_and(|lease| lease.token_hash == hash && lease.expires_at > time
+                        && group.is_none_or(|group| {
+                            !state.leases.iter().any(|(id, other)| *id < user && group.includes(*id) && other.expires_at > time)
+                        }))) => Ok(None),
             _ => Err(DeviceError::InUse.into()),
         }
     }

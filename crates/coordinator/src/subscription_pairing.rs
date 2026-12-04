@@ -79,6 +79,9 @@ pub(crate) async fn approve(
     Json(input): Json<Approval>,
 ) -> Result<Json<Value>, Failure> {
     let token = bearer(&headers)?.to_owned();
+    if token.starts_with("gp_") {
+        return Err(Failure(StatusCode::FORBIDDEN, "subscription_key_required".into()));
+    }
     let name = input.name.trim().to_owned();
     if name.is_empty()
         || name.len() > 128
@@ -147,10 +150,15 @@ fn enroll(user: Uuid, proof: Proof, name: &str) -> Result<Enrollment, SessionErr
     Ok(Ok(proof.key))
 }
 
-pub(crate) async fn enroll_for_lease(user: Uuid, signed: String) -> Result<[u8; 32], Failure> {
+pub(crate) async fn enroll_for_lease(
+    user: Uuid, signed: String, expected: Option<[u8; 32]>,
+) -> Result<[u8; 32], Failure> {
     let (wire, name) = signed.split_once('~').unwrap_or((&signed, ""));
     let proof = verify(wire, LEASE_PREFIX, LEASE_DOMAIN)
         .ok_or_else(|| Failure(StatusCode::UNAUTHORIZED, "invalid_device_proof".into()))?;
+    if expected.is_some_and(|key| key != proof.key) {
+        return Err(Failure(StatusCode::FORBIDDEN, "device_not_authorized".into()));
+    }
     let name = name.to_string();
     blocking(move || enroll(user, proof, &name)).await?
         .map_err(|(status, message)| Failure(status, message.into()))
@@ -168,22 +176,50 @@ pub(crate) fn require_active_installation(user: Uuid, key: [u8; 32]) -> Result<(
     if active { Ok(()) } else { Err(crate::devices::DeviceError::Revoked.into()) }
 }
 
+pub(crate) fn lease_group(user: Uuid) -> Result<Option<crate::devices::LeaseGroup>, SessionError> {
+    let Some(path) = std::env::var_os("GARLIC_SUBSCRIPTION_DB") else { return Ok(None); };
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    let tx = db.transaction()?;
+    let Some(scope) = tx.query_row("SELECT subscription_id FROM account_aliases WHERE legacy_user_id=?1",
+        [user.to_string()], |row| row.get::<_, String>(0)).optional()? else { return Ok(None); };
+    let mut users = tx.prepare("SELECT legacy_user_id FROM account_aliases WHERE subscription_id=?1")?;
+    let mut active = tx.prepare("SELECT installation_key FROM devices WHERE subscription_id=?1 AND revoked_at IS NULL")?;
+    let mut aliases = Vec::new();
+    for row in users.query_map([&scope], |row| row.get::<_, String>(0))? {
+        aliases.push(Uuid::parse_str(&row?)?);
+    }
+    let keys = active.query_map([&scope], |row| row.get::<_, [u8; 32]>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(crate::devices::LeaseGroup { users: aliases, active: keys }))
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DeviceRead {
     proof: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    login: bool,
 }
 
 pub(crate) async fn device_view(
     State(app): State<Shared>,
     Json(input): Json<DeviceRead>,
-) -> Result<Json<Value>, Failure> {
+) -> Result<impl axum::response::IntoResponse, Failure> {
     let denied = || Failure(StatusCode::UNAUTHORIZED, "invalid_device_proof".into());
     let (wire, label) = input.proof.split_once('~').unwrap_or((&input.proof, ""));
-    let proof = verify(wire, "garlic:view:v1:", b"Garlic subscription view v1\0").ok_or_else(denied)?;
+    let proof = if input.login {
+        verify(wire, "garlic:device-login:v1:", b"Garlic device login v1\0")
+    } else {
+        verify(wire, "garlic:view:v1:", b"Garlic subscription view v1\0")
+    }.ok_or_else(denied)?;
     if let Some(remote) = &app.authority {
-        return Ok(Json(remote.request("v1/subscription/device/view", "", Some(json!(input))).await?));
+        let view = remote.request("v1/subscription/device/view", "", Some(json!(input))).await?;
+        if let Some(token) = view["device_session"].as_str() {
+            crate::http::await_portable_session(&app, token).await?;
+        }
+        return Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(view)));
     }
+    let login = input.login;
     let confirmed = proof.confirmed_name(label).map(str::to_owned);
     let view = blocking(move || -> Result<Option<Value>, SessionError> {
         let Some(path) = std::env::var_os("GARLIC_SUBSCRIPTION_DB") else { return Ok(None); };
@@ -192,19 +228,33 @@ pub(crate) async fn device_view(
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
         if proof.expires <= now || proof.expires > now + LIFETIME_SECS { return Ok(None); }
-        let owner: Option<String> = tx.query_row(
-            "SELECT subscription_id FROM devices WHERE installation_key=?1 AND revoked_at IS NULL",
-            [proof.key], |r| r.get(0)).optional()?;
-        let Some(owner) = owner else { return Ok(None); };
+        let binding: Option<(String, Option<i64>)> = tx.query_row(
+            "SELECT subscription_id,revoked_at FROM devices WHERE installation_key=?1",
+            [proof.key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((owner, revoked)) = binding else { return Ok(None); };
+        if revoked.is_some() {
+            return if login { Err(crate::devices::DeviceError::Revoked.into()) } else { Ok(None) };
+        }
         tx.execute("DELETE FROM pairing_requests WHERE expires_at<=?1", [now])?;
         if tx.execute("INSERT INTO pairing_requests(challenge_hash,installation_key,expires_at,consumed_at) VALUES(?1,?2,?3,?4) ON CONFLICT(challenge_hash) DO NOTHING",
             params![proof.nonce_hash, proof.key, proof.expires, now])? == 0 { return Ok(None); }
         if let Some(name) = confirmed.as_deref().or(proof.platform_name) {
             tx.execute("UPDATE devices SET display_name=?1 WHERE installation_key=?2 AND display_name<>?1 AND (?3 OR display_name IN ('Garlic Legacy','Garlic для Android','Garlic для Windows'))", params![name, proof.key, confirmed.is_some()])?;
         }
-        let view = crate::subscriptions::summary(&tx, path, &owner)?;
+        let mut view = crate::subscriptions::summary(&tx, path, &owner)?;
+        if let Some(view) = view.as_mut().filter(|_| login) {
+            let scope = Uuid::parse_str(&owner)?;
+            crate::subscriptions::eligible_share_scope(&app, &tx, scope)?;
+            let (alias, token) = app.accounts.paired_device_session(scope, proof.key)?;
+            tx.execute("INSERT INTO account_aliases VALUES (?1,?2,'Ключ подписки') ON CONFLICT(legacy_user_id) DO NOTHING",
+                params![alias.to_string(), owner])?;
+            if crate::subscriptions::subscription_id(&tx, alias)? != scope {
+                return Err(crate::accounts::denied());
+            }
+            view["device_session"] = json!(token);
+        }
         tx.commit()?;
         Ok(view)
     }).await?;
-    view.map(Json).ok_or_else(denied)
+    view.map(|view| ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(view))).ok_or_else(denied)
 }

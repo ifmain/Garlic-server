@@ -337,6 +337,18 @@ struct Login {
     #[serde(default)]
     network_session: bool,
 }
+pub(crate) async fn await_portable_session(app: &Shared, token: &str) -> Result<(), Failure> {
+    for _ in 0..80 {
+        let local = app.clone();
+        let auth = token.to_owned();
+        if blocking(move || local.accounts.user(&auth)).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Err(Failure(StatusCode::SERVICE_UNAVAILABLE, "account synchronization pending".into()))
+}
+
 async fn login(State(app): State<Shared>, Json(body): Json<Login>) -> Reply {
     if let Some(remote) = &app.authority {
         let mut grant = remote.request("v1/auth/login", "", Some(json!({
@@ -344,16 +356,9 @@ async fn login(State(app): State<Shared>, Json(body): Json<Login>) -> Reply {
         }))).await?;
         let token = grant["token"].as_str().ok_or_else(|| Failure(StatusCode::BAD_GATEWAY, "invalid authority grant".into()))?.to_owned();
         // Wait for the authenticated snapshot so the first device claim can use the grant immediately.
-        for _ in 0..80 {
-            let local = app.clone();
-            let auth = token.clone();
-            if blocking(move || local.accounts.user(&auth)).await.is_ok() {
-                grant["authority"] = json!(app.accounts.owner);
-                return Ok(Json(grant));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        return Err(Failure(StatusCode::SERVICE_UNAVAILABLE, "account synchronization pending".into()));
+        await_portable_session(&app, &token).await?;
+        grant["authority"] = json!(app.accounts.owner);
+        return Ok(Json(grant));
     }
     Ok(Json(
         blocking(move || {
@@ -481,7 +486,7 @@ async fn claim(
     let token = bearer(&headers)?.to_owned();
     let local = app.clone();
     let auth = token.clone();
-    let (user, _) = blocking(move || local.accounts.user(&auth)).await?;
+    let (user, session) = blocking(move || local.accounts.user(&auth)).await?;
     if let Some(proof) = body.installation_proof.as_ref() {
         if proof.len() > 350 {
             return Err(Failure(StatusCode::BAD_REQUEST, "invalid_device_proof".into()));
@@ -494,11 +499,16 @@ async fn claim(
         blocking(move || crate::subscriptions::require_share_subscription(&authority, &account)).await?;
         let device = uuid::Uuid::parse_str(&body.device_id).ok().filter(|id| !id.is_nil())
             .ok_or_else(|| Failure(StatusCode::BAD_REQUEST, "device_authorization_failed".into()))?;
-        let installation = crate::subscription_pairing::enroll_for_lease(user.id, proof.clone()).await?;
-        let lease = blocking(move || app.devices.claim_installation(user.id, device, installation)).await?;
+        let installation = crate::subscription_pairing::enroll_for_lease(
+            user.id, proof.clone(), crate::accounts::paired_device(&token, &session)?,
+        ).await?;
+        let lease = blocking(move || {
+            let group = crate::subscription_pairing::lease_group(user.id)?.ok_or(DeviceError::Revoked)?;
+            app.devices.claim_installation(user.id, device, installation, &group, body.takeover)
+        }).await?;
         return Ok(Json(json!(lease)));
     }
-    if token.starts_with("gs_") || user.username.starts_with(crate::accounts::admin::SUBSCRIPTION_ACCOUNT_PREFIX) {
+    if token.starts_with("gs_") || token.starts_with("gp_") || user.username.starts_with(crate::accounts::admin::SUBSCRIPTION_ACCOUNT_PREFIX) {
         return Err(Failure(StatusCode::FORBIDDEN, "installation_proof_required".into()));
     }
     if user.role == garlic_relay_data::control::Role::Admin && !app.require_device && app.authority.is_none() {
@@ -514,7 +524,8 @@ async fn claim(
         ));
     }
     let lease = blocking(move || {
-        app.devices.claim(user.id, &body.device_id, body.takeover)
+        let group = crate::subscription_pairing::lease_group(user.id)?;
+        app.devices.claim_legacy(user.id, &body.device_id, body.takeover, group.as_ref())
     })
     .await?;
     Ok(Json(json!(lease)))
@@ -526,7 +537,9 @@ pub async fn check_lease(
     device: &str,
 ) -> Result<(), Failure> {
     let installation = is_installation_lease(device);
-    if !installation && (token.starts_with("gs_") || user.username.starts_with(crate::accounts::admin::SUBSCRIPTION_ACCOUNT_PREFIX)) {
+    if !installation && (token.starts_with("gs_") || token.starts_with("gp_")
+        || user.username.starts_with(crate::accounts::admin::SUBSCRIPTION_ACCOUNT_PREFIX))
+    {
         return Err(Failure(StatusCode::FORBIDDEN, "installation_proof_required".into()));
     }
     if let Some(remote) = &app.authority {
@@ -536,10 +549,18 @@ pub async fn check_lease(
     } else {
         let user = user.clone();
         let device = device.to_owned();
+        let auth = token.to_owned();
         let legacy_exempt = !app.require_device
             && (device.is_empty() || user.role == garlic_relay_data::control::Role::Admin);
         blocking(move || {
-            if let Some(key) = app.devices.installation(user.id, &device, !legacy_exempt)? {
+            let group = crate::subscription_pairing::lease_group(user.id)?;
+            if let Some(key) = app.devices.installation(user.id, &device, !legacy_exempt, group.as_ref())? {
+                if auth.starts_with("gp_") {
+                    let (_, session) = app.accounts.user(&auth)?;
+                    if crate::accounts::paired_device(&auth, &session)? != Some(key) {
+                        return Err(crate::devices::DeviceError::Revoked.into());
+                    }
+                }
                 crate::subscription_pairing::require_active_installation(user.id, key)?;
                 crate::subscriptions::require_share_subscription(&app, &user)?;
             }
@@ -583,7 +604,7 @@ async fn update_device(
     let token = bearer(&headers)?.to_owned();
     let local = app.clone();
     let auth = token.clone();
-    let (user, _) = blocking(move || local.accounts.user(&auth)).await?;
+    let (user, session) = blocking(move || local.accounts.user(&auth)).await?;
     if let Some(remote) = &app.authority {
         return Ok(Json(
             remote
@@ -600,15 +621,24 @@ async fn update_device(
         ));
     }
     blocking(move || {
-        if let Some(key) = app.devices.installation(user.id, &body.token, false)? {
+        let group = crate::subscription_pairing::lease_group(user.id)?;
+        if let Some(key) = app.devices.installation(user.id, &body.token, false, group.as_ref())? {
+            if crate::accounts::paired_device(&token, &session)?.is_some_and(|expected| key != expected) {
+                return Err(crate::devices::DeviceError::Revoked.into());
+            }
             if !release {
                 crate::subscription_pairing::require_active_installation(user.id, key)?;
                 crate::subscriptions::require_share_subscription(&app, &user)?;
             }
             app.devices.update_installation(user.id, &body.token, release)
+        } else if token.starts_with("gp_") {
+            Err(crate::devices::DeviceError::Revoked.into())
         } else if user.role == garlic_relay_data::control::Role::Admin && !app.require_device {
             Ok(())
         } else {
+            if !release {
+                app.devices.installation(user.id, &body.token, true, group.as_ref())?;
+            }
             app.devices.update(user.id, &body.token, release)
         }
     })

@@ -71,6 +71,18 @@ pub fn denied() -> SessionError {
     io::Error::new(io::ErrorKind::PermissionDenied, "authorization denied").into()
 }
 
+pub(crate) fn paired_device_binding(installation: [u8; 32]) -> String {
+    format!("garlic-device:{}", B64.encode(installation))
+}
+
+pub(crate) fn paired_device(token: &str, session: &Session) -> Result<Option<[u8; 32]>, SessionError> {
+    if !token.starts_with("gp_") { return Ok(None); }
+    let key = session.key_id.as_deref().and_then(|key| key.strip_prefix("garlic-device:"))
+        .and_then(|key| B64.decode(key).ok()).and_then(|key| key.try_into().ok())
+        .ok_or_else(denied)?;
+    Ok(Some(key))
+}
+
 fn eligible(user: &User, timestamp: u64) -> bool {
     user.enabled
         && !matches!(user.subscription,Subscription::ExpiresAt { expires_at } if expires_at <= timestamp)
@@ -292,7 +304,21 @@ impl AccountsService {
     pub fn user(&self, token: &str) -> Result<(User, Session), SessionError> {
         let db: Accounts = files::read(&self.accounts)?;
         db.check_version()?;
-        db.user(&self.owner, token)
+        let (user, session) = db.user(&self.owner, token)?;
+        if let Some(key) = paired_device(token, &session)? {
+            if user.role != garlic_relay_data::control::Role::Client
+                || !user.username.starts_with(admin::SUBSCRIPTION_ACCOUNT_PREFIX)
+            {
+                return Err(denied());
+            }
+            let authority = std::env::var("GARLIC_ACCOUNT_AUTHORITY").unwrap_or_default();
+            let public = std::env::var("GARLIC_PUBLIC_URL")
+                .or_else(|_| std::env::var("GARLIC_DNS_URL")).unwrap_or_default();
+            if authority.is_empty() || authority.trim_end_matches('/') == public.trim_end_matches('/') {
+                crate::subscription_pairing::require_active_installation(user.id, key)?;
+            }
+        }
+        Ok((user, session))
     }
 
     pub fn logout(&self, token: &str) -> Result<(), SessionError> {

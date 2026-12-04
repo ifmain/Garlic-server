@@ -9,6 +9,7 @@ import sqlite3
 import ssl
 import subprocess
 import tempfile
+import uuid
 from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPSHandler, ProxyHandler, Request
 
@@ -16,6 +17,7 @@ from windows_module_reload import certificates, free_port, wait
 
 
 def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
+    extension = ".exe" if os.name == "nt" else ""
     certificates(folder)
     port = free_port()
     origin = f"https://127.0.0.1:{port}"
@@ -35,7 +37,7 @@ def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
     env["GARLIC_NODE_IDENTITY_FILE"] = str(folder / "identity.json")
 
     def cli(*args, secret=None):
-        subprocess.run([binaries / "garlic-auth.exe", *args], env=env, cwd=folder, check=True,
+        subprocess.run([binaries / ("garlic-auth" + extension), *args], env=env, cwd=folder, check=True,
                        input=secret, text=True, stdout=subprocess.DEVNULL, timeout=30)
 
     password = secrets.token_urlsafe(24)
@@ -55,7 +57,7 @@ def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
             return json.load(response)
 
     with contextlib.ExitStack() as cleanup:
-        server = subprocess.Popen([binaries/"garlic-server.exe", "--role", "exit"], cwd=folder, env=env)
+        server = subprocess.Popen([binaries/("garlic-server" + extension), "--role", "exit"], cwd=folder, env=env)
         def stop():
             server.terminate()
             server.wait(timeout=10)
@@ -70,7 +72,7 @@ def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         installations = [Ed25519PrivateKey.generate() for _ in range(3)]
         device_keys = [key.public_key().public_bytes_raw() for key in installations]
-        first_scope, other_scope = "1" * 32, "2" * 32
+        first_scope, other_scope = str(uuid.UUID("1" * 32)), str(uuid.UUID("2" * 32))
         with contextlib.closing(sqlite3.connect(database)) as db, db:
             db.executemany("INSERT INTO subscriptions VALUES (?,?,?)",
                            [(first_scope,"shared",5), (other_scope,"other",None)])
@@ -82,20 +84,20 @@ def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
                             (device_keys[2],other_scope,"desktop",None)])
         path = "/v1/subscription/me"
         a, second, b = [request(path, token=key) for key in keys]
-        grants = {scope: {"scope":scope, "publisher":"aa"*32, "expires_at":4102444800,
+        grants = {scope: {"scope":uuid.UUID(scope).hex, "publisher":"aa"*32, "expires_at":4102444800,
                           "url":f"https://storage.example/{scope}?fixture=1"}
                   for scope in (first_scope, other_scope)}
         grantfile = folder / "snapshot-downloads.json"
-        grantfile.write_text(json.dumps(grants))
+        grantfile.write_text(json.dumps({uuid.UUID(scope).hex: grant for scope, grant in grants.items()}))
         for key,scope in zip(keys,(first_scope,first_scope,other_scope)):
             assert request(path,token=key)["snapshot_download"] == grants[scope]
         import base64
         import time
         device_path = "/v1/subscription/device/view"
-        def read_proof(key, offset=60, domain=b"Garlic subscription view v1\0"):
+        def read_proof(key, offset=60, domain=b"Garlic subscription view v1\0", prefix="garlic:view:v1:"):
             body = key.public_key().public_bytes_raw() + secrets.token_bytes(32) + (int(time.time()) + offset).to_bytes(8, "big")
             signed = body + key.sign(domain + body)
-            return {"proof": "garlic:view:v1:" + base64.urlsafe_b64encode(signed).decode().rstrip("=")}
+            return {"proof": prefix + base64.urlsafe_b64encode(signed).decode().rstrip("=")}
         once = read_proof(installations[0])
         assert request(device_path, once) == dict(a, snapshot_download=grants[first_scope])
         assert request(device_path, read_proof(installations[2])) == dict(b, snapshot_download=grants[other_scope])
@@ -108,14 +110,60 @@ def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
                 assert error.code == 401
             else:
                 raise AssertionError("invalid device proof accepted")
+        # A paired device receives a portable credential after proving possession
+        # of its own private key. The credential alone cannot pair a second device.
+        def login_proof(key):
+            return dict(read_proof(key, domain=b"Garlic device login v1\0", prefix="garlic:device-login:v1:"), login=True)
+
+        proof = login_proof(installations[0])
+        paired = request(device_path, proof)
+        paired_token = paired.pop("device_session")
+        assert paired_token.startswith("gp_")
+        assert paired == dict(a, snapshot_download=grants[first_scope])
+        assert request(path, token=paired_token) == paired
+
+        def claim(installation):
+            proof = read_proof(installation, domain=b"Garlic subscription lease v1\0")
+            return {"device_id": "4b9ee249-d9f1-46ae-ac5a-b65b28a9702e",
+                    "installation_proof": proof["proof"].replace("garlic:view:v1:", "garlic:lease:v1:")}
+
+        def reject(path, body, token, status, code):
+            try:
+                request(path, body, token)
+            except HTTPError as error:
+                assert error.code == status and json.load(error)["error"] == code
+            else:
+                raise AssertionError(f"Device scope check unexpectedly succeeded for {path}")
+
+        lease = request("/v1/auth/device/claim", claim(installations[0]), paired_token)["token"]
+        assert lease.startswith("gd_")
+        assert request("/v1/auth/device/check", {"token": lease}, paired_token) == {"ok": True}
+        reject("/v1/auth/device/claim", claim(installations[2]), paired_token, 403, "device_not_authorized")
+        reject("/v1/subscription/key", {}, paired_token, 403, "subscription_key_required")
+        reject("/v1/subscription/pair/approve", {"code": "unused", "name": "Fixture"}, paired_token, 403, "subscription_key_required")
+        reject("/v1/subscription/device/revoke", {"device_id": device_keys[2].hex()}, paired_token, 403, "subscription_key_required")
+        reject(device_path, dict(read_proof(installations[0]), login=True), None, 401, "invalid_device_proof")
+        # A second installation in the same subscription uses a different alias
+        # and cannot replace the first connection as a side effect of signing in.
+        second_phone = Ed25519PrivateKey.generate()
+        registration = claim(second_phone)
+        reject("/v1/auth/device/claim", registration, keys[1], 409, "device_in_use")
+        assert request("/v1/auth/device/check", {"token": lease}, paired_token) == {"ok": True}
+        switch = dict(claim(second_phone), takeover=True)
+        second_lease = request("/v1/auth/device/claim", switch, keys[1])["token"]
+        reject("/v1/auth/device/check", {"token": lease}, paired_token, 409, "device_in_use")
+        assert request("/v1/auth/device/check", {"token": second_lease}, keys[1]) == {"ok": True}
+        request("/v1/auth/device/release", {"token": second_lease}, keys[1])
+        request("/v1/subscription/device/revoke", {"device_id": second_phone.public_key().public_bytes_raw().hex()}, keys[1])
+        lease = request("/v1/auth/device/claim", claim(installations[0]), paired_token)["token"]
         grants[first_scope]["expires_at"] = 1
-        grantfile.write_text(json.dumps(grants))
+        grantfile.write_text(json.dumps({uuid.UUID(scope).hex: grant for scope, grant in grants.items()}))
         assert request(path,token=keys[0]) == a
         grantfile.unlink()
         assert a == second and a["device_limit"] == 5 and a["active_devices"] == 1
         assert [x["name"] for x in a["devices"]] == ["phone"]
         assert b["device_limit"] is None and [x["name"] for x in b["devices"]] == ["desktop"]
-        core = binaries / "garlic-internal-network.exe"
+        core = binaries / ("garlic-internal-network" + extension)
         subprocess.run([core, "set-key", "--key-stdin", origin], input=keys[1], text=True,
                        env=env, cwd=folder, stdout=subprocess.DEVNULL, check=True, timeout=15)
         actual = subprocess.check_output([core, "subscription"], env=env, cwd=folder, timeout=15)
@@ -170,6 +218,8 @@ def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
             android(folder/"ca.pem", origin, keys[1], verify_removed)
         reply = subprocess.check_output([core, "subscription", "revoke", phone],
                                         env=env, cwd=folder, timeout=15)
+        reject("/v1/auth/device/renew", {"token": lease}, paired_token, 403, "device_not_authorized")
+        reject(device_path, login_proof(installations[0]), None, 403, "device_not_authorized")
         assert json.loads(reply) == {"revoked": True}
         assert request(revoke, {"device_id": phone}, keys[1]) == {"revoked": True}
         remaining = request(path, token=keys[1])
@@ -224,7 +274,7 @@ def verify_pairing(request, core, folder, env, keys, database):
     assert len(view["devices"]) == 1 and view["devices"][0]["name"] == "Garlic Legacy"
 
     with contextlib.closing(sqlite3.connect(database)) as db, db:
-        db.execute("UPDATE subscriptions SET device_limit=2 WHERE id=?",("1"*32,))
+        db.execute("UPDATE subscriptions SET device_limit=2 WHERE id=?",(str(uuid.UUID("1"*32)),))
     candidates = [code_for("installation-B"), code_for("installation-C")]
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(lambda code: approve(code, keys[1])[0], candidates))

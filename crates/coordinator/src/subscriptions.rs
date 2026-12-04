@@ -102,7 +102,7 @@ const SHARE_KEYS_SQL: &str = "CREATE TABLE IF NOT EXISTS subscription_keys (
     token TEXT NOT NULL
 ) STRICT";
 
-fn eligible_share_scope(app: &Shared, db: &Connection, scope: Uuid) -> Result<(), SessionError> {
+pub(crate) fn eligible_share_scope(app: &Shared, db: &Connection, scope: Uuid) -> Result<(), SessionError> {
     let aliases = group_aliases(db, scope)?;
     if app.accounts.subscription_has_active_member(&aliases)? { Ok(()) }
     else { Err(crate::accounts::SubscriptionExpired.into()) }
@@ -116,7 +116,7 @@ pub(crate) fn group_aliases(db: &Connection, scope: Uuid) -> Result<Vec<Uuid>, S
     Ok(aliases)
 }
 
-fn subscription_id(db: &Connection, user: Uuid) -> Result<Uuid, SessionError> {
+pub(crate) fn subscription_id(db: &Connection, user: Uuid) -> Result<Uuid, SessionError> {
     let id: String = db.query_row("SELECT subscription_id FROM account_aliases WHERE legacy_user_id=?1",
                                   [user.to_string()], |row| row.get(0))?;
     Ok(Uuid::parse_str(&id)?)
@@ -137,6 +137,9 @@ pub(crate) async fn copy_key(
     headers: HeaderMap,
 ) -> Result<impl axum::response::IntoResponse, Failure> {
     let token = bearer(&headers)?.to_owned();
+    if token.starts_with("gp_") {
+        return Err(Failure(StatusCode::FORBIDDEN, "subscription_key_required".into()));
+    }
     let value = if let Some(remote) = &app.authority {
         remote.request("v1/subscription/key", &token, Some(json!({}))).await?
     } else {
@@ -372,6 +375,9 @@ pub(crate) async fn revoke_device(
     Json(input): Json<RevokeDevice>,
 ) -> Result<Json<Value>, Failure> {
     let token = bearer(&headers)?.to_owned();
+    if token.starts_with("gp_") {
+        return Err(Failure(StatusCode::FORBIDDEN, "subscription_key_required".into()));
+    }
     if input.device_id.len() != 64 || !input.device_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Failure(StatusCode::BAD_REQUEST, "invalid_device_id".into()));
     }

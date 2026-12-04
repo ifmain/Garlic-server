@@ -105,6 +105,28 @@ fn generate_access_key(db: &mut Accounts, user: &User, prefix: &str) -> Result<(
 }
 
 impl AccountsService {
+    pub(crate) fn paired_device_session(
+        &self, scope: uuid::Uuid, installation: [u8; 32],
+    ) -> Result<(uuid::Uuid, String), SessionError> {
+        let name = format!("{SUBSCRIPTION_ACCOUNT_PREFIX}{}", scope.simple());
+        let binding = super::paired_device_binding(installation);
+        files::edit(&self.accounts, |db: &mut Accounts| {
+            let user = if let Some(user) = db.users.values().find(|user| user.username == name) {
+                if user.role != Role::Client { return Err(denied()); }
+                user.clone()
+            } else {
+                let disabled_password = operator::hash_password(&random_secret("")?)?;
+                operator::insert(db, &name, disabled_password, Role::Client, Subscription::Unlimited)?
+            };
+            let (token, _) = generate_access_key(db, &user, "gp")?;
+            // A new sign-in replaces the previous credential for this installation only.
+            db.sessions.retain(|_, session| session.key_id.as_deref() != Some(&binding));
+            let session = db.sessions.get_mut(&token_hash(&token)).ok_or_else(denied)?;
+            session.key_id = Some(binding);
+            Ok((user.id, token))
+        })
+    }
+
     pub(crate) fn update_group(&self, token: &str, ids: &[uuid::Uuid], action: &str, expiry: Option<&str>) -> Result<(), SessionError> {
         files::edit(&self.accounts, |db: &mut Accounts| {
             check(db, &self.owner, token)?;
