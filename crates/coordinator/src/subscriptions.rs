@@ -7,7 +7,7 @@ use axum::{
 use garlic_relay_session::SessionError;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 use uuid::Uuid;
 
 const PREMIUM_SQL: &str = "CREATE TABLE IF NOT EXISTS subscription_premium (
@@ -64,36 +64,72 @@ pub(crate) fn admin_provision(path: &Path, id: &str, name: &str) -> Result<(), S
     Ok(())
 }
 
-pub(crate) fn admin_summaries(path: &Path, users: &mut [Value]) -> Result<(), SessionError> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+pub(crate) fn admin_summaries(
+    path: &Path, users: &mut [Value], devices: &crate::devices::DeviceStore,
+) -> Result<(), SessionError> {
+    let active_legacy = devices.active_legacy_devices()?;
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
-    let mut query = db.prepare(
-        "WITH totals AS (
-            SELECT subscription_id, count(*) AS active_devices FROM devices
-            WHERE revoked_at IS NULL GROUP BY subscription_id
-         )
-         SELECT a.legacy_user_id, s.id, s.display_name, s.device_limit, coalesce(t.active_devices,0)
-         FROM account_aliases a JOIN subscriptions s ON s.id=a.subscription_id
-         LEFT JOIN totals t ON t.subscription_id=s.id",
+    let tx = db.transaction()?;
+    let mut query = tx.prepare(
+        "SELECT a.legacy_user_id, s.id, s.display_name, s.device_limit, a.display_name
+         FROM account_aliases a JOIN subscriptions s ON s.id=a.subscription_id",
     )?;
     let summaries = query.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, (
             row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-            row.get::<_, Option<i64>>(3)?, row.get::<_, i64>(4)?,
+            row.get::<_, Option<i64>>(3)?, row.get::<_, String>(4)?,
         )))
-    })?.collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
+    })?.collect::<Result<BTreeMap<_, _>, _>>()?;
+    let mut online: BTreeMap<&str, BTreeMap<&str, &str>> = BTreeMap::new();
+    for (user, (group, _, _, alias)) in &summaries {
+        if let Some(ids) = Uuid::parse_str(user).ok().and_then(|id| active_legacy.get(&id)) {
+            let group_devices = online.entry(group).or_default();
+            for id in ids {
+                group_devices.entry(id).or_insert(alias);
+            }
+        }
+    }
+    let mut by_group: BTreeMap<&str, (Vec<Value>, Option<i64>)> = BTreeMap::new();
     for user in users {
-        if let Some((id, name, limit, count)) = user["user_id"].as_str().and_then(|id| summaries.get(id)) {
+        if let Some((id, name, limit, _)) = user["user_id"].as_str().and_then(|id| summaries.get(id)) {
+            let (registered, premium) = match by_group.entry(id.as_str()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((registered_devices(&tx, id)?, premium_quota(&tx, id)?))
+                }
+            };
             user["subscription_id"] = json!(id);
             user["subscription_name"] = json!(name);
             user["device_limit"] = json!(limit);
-            user["active_devices"] = json!(count);
-            user["premium_gb"] = json!(premium_quota(&db, id)?);
+            user["active_devices"] = json!(registered.len());
+            user["devices"] = json!(registered);
+            user["legacy_online"] = json!(online.get(id.as_str()).into_iter().flat_map(|group| {
+                group.iter().map(|(id, alias)| json!({"id": id, "alias": alias}))
+            }).collect::<Vec<_>>());
+            user["premium_gb"] = json!(premium);
         } else if user["username"].as_str().is_some_and(|name| name.starts_with("svc-") || name == "sni_gateway") {
             user["account_kind"] = json!("service");
         }
     }
     Ok(())
+}
+
+fn registered_devices(db: &Connection, id: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut query = db.prepare_cached(
+        "SELECT lower(hex(installation_key)),display_name,enrolled_at,last_seen_at
+         FROM devices WHERE subscription_id=?1 AND revoked_at IS NULL
+         ORDER BY enrolled_at,installation_key",
+    )?;
+    let rows = query.query_map([id], |row| {
+        Ok(json!({
+            "id": row.get::<_, String>(0)?,
+            "name": row.get::<_, String>(1)?,
+            "enrolled_at": row.get::<_, i64>(2)?,
+            "last_seen_at": row.get::<_, Option<i64>>(3)?,
+        }))
+    })?;
+    rows.collect()
 }
 
 const SHARE_KEYS_SQL: &str = "CREATE TABLE IF NOT EXISTS subscription_keys (
@@ -239,22 +275,7 @@ pub(crate) fn summary(tx: &rusqlite::Transaction<'_>, path: &Path, id: &str) -> 
             }))
         }
     ).optional()? else { return Ok(None); };
-    let devices = {
-        let mut query = tx.prepare(
-            "SELECT lower(hex(installation_key)),display_name,enrolled_at,last_seen_at
-             FROM devices WHERE subscription_id=?1 AND revoked_at IS NULL
-             ORDER BY enrolled_at,installation_key",
-        )?;
-        let rows = query.query_map([summary["id"].as_str().expect("string column")], |row| {
-            Ok(json!({
-                "id": row.get::<_, String>(0)?,
-                "name": row.get::<_, String>(1)?,
-                "enrolled_at": row.get::<_, i64>(2)?,
-                "last_seen_at": row.get::<_, Option<i64>>(3)?,
-            }))
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
+    let devices = registered_devices(tx, id)?;
     summary["active_devices"] = json!(devices.len());
     summary["devices"] = json!(devices);
     summary["maintenance_nodes"] = json!(garlic_registry::maintenance::nodes(tx)?);

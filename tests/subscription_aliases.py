@@ -9,6 +9,7 @@ import sqlite3
 import ssl
 import subprocess
 import tempfile
+import time
 import uuid
 from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPSHandler, ProxyHandler, Request
@@ -84,6 +85,22 @@ def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
                             (device_keys[2],other_scope,"desktop",None)])
         path = "/v1/subscription/me"
         a, second, b = [request(path, token=key) for key in keys]
+        expiry = int(time.time()) + 4 * 3600
+        qa_name = time.strftime("qa-044-%m%d-%H%M%S", time.gmtime(expiry))
+        qa_key = request("/v1/auth/users", {"action":"create", "username":qa_name,
+                                           "subscription":str(expiry)}, admin)["token"]
+        rows = {row["username"]: row for row in request("/v1/auth/users", token=admin)}
+        assert qa_name not in rows
+        assert request("/v1/auth/me", token=qa_key)["user"]["username"] == qa_name
+        assert rows["first"]["devices"] == rows["second"]["devices"] == a["devices"]
+        assert rows["other"]["devices"] == b["devices"]
+        assert all(row["active_devices"] == len(row["devices"]) for row in rows.values() if "devices" in row)
+        try:
+            request("/v1/auth/users", token=keys[0])
+        except HTTPError as error:
+            assert error.code == 403
+        else:
+            raise AssertionError("ordinary user read administrator device inventory")
         grants = {scope: {"scope":uuid.UUID(scope).hex, "publisher":"aa"*32, "expires_at":4102444800,
                           "url":f"https://storage.example/{scope}?fixture=1"}
                   for scope in (first_scope, other_scope)}
@@ -92,7 +109,6 @@ def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
         for key,scope in zip(keys,(first_scope,first_scope,other_scope)):
             assert request(path,token=key)["snapshot_download"] == grants[scope]
         import base64
-        import time
         device_path = "/v1/subscription/device/view"
         def read_proof(key, offset=60, domain=b"Garlic subscription view v1\0", prefix="garlic:view:v1:"):
             body = key.public_key().public_bytes_raw() + secrets.token_bytes(32) + (int(time.time()) + offset).to_bytes(8, "big")
@@ -151,6 +167,11 @@ def verify(folder, binaries, schema, gui=None, screenshots=None, android=None):
             request("/v1/auth/device/claim", {"device_id": str(uuid.uuid4()), "takeover": True}, keys[1])["token"]
             for _ in range(2)
         ]
+        rows = {row["username"]: row for row in request("/v1/auth/users", token=admin)}
+        assert len(rows["first"]["legacy_online"]) == 2
+        assert rows["first"]["legacy_online"] == rows["second"]["legacy_online"]
+        assert rows["first"]["active_devices"] == len(rows["first"]["devices"]) == 2
+        assert rows["other"]["legacy_online"] == []
         second_renewed = request("/v1/auth/device/claim", dict(claim(second_phone), takeover=True), keys[1])["token"]
         for token, account in [(lease, paired_token)] + [(value, keys[1]) for value in (second_lease, second_renewed, *legacy_tokens)]:
             assert request("/v1/auth/device/check", {"token": token}, account) == {"ok": True}

@@ -85,6 +85,30 @@ impl DeviceStore {
         }
     }
 
+    fn read(&self) -> Result<Devices, SessionError> {
+        match files::read(&self.path) {
+            Err(error) if error.downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => Ok(Devices::default()),
+            other => other,
+        }
+    }
+
+    pub(crate) fn active_legacy_devices(&self) -> Result<BTreeMap<Uuid, Vec<String>>, SessionError> {
+        let state = self.read()?;
+        let time = now();
+        let mut active: BTreeMap<Uuid, Vec<String>> = BTreeMap::new();
+        for (user, lease) in state.leases.iter()
+            .chain(state.legacy_devices.iter().flat_map(|(user, devices)| {
+                devices.values().map(move |lease| (user, lease))
+            }))
+        {
+            if lease.expires_at > time {
+                active.entry(*user).or_default().push(lease.device_id.clone());
+            }
+        }
+        Ok(active)
+    }
+
     pub(crate) fn claim(&self, user: Uuid, device: &str) -> Result<Claimed, SessionError> {
         let device = Uuid::parse_str(device)
             .ok()
@@ -167,12 +191,7 @@ impl DeviceStore {
         token: &str,
         require_legacy: bool,
     ) -> Result<Option<[u8; 32]>, SessionError> {
-        let state: Devices = match files::read(&self.path) {
-            Ok(state) => state,
-            Err(error) if error.downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Devices::default(),
-            Err(error) => return Err(error),
-        };
+        let state = self.read()?;
         let hash = token_hash(token);
         let time = now();
         match state.installation_leases.get(&hash) {

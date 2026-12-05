@@ -403,7 +403,7 @@ async fn users(State(app): State<Shared>, headers: HeaderMap) -> Reply {
         blocking(move || {
             let mut list = app.accounts.admin_users(&token)?;
             if let Some(path) = std::env::var_os("GARLIC_SUBSCRIPTION_DB") {
-                crate::subscriptions::admin_summaries(std::path::Path::new(&path), &mut list)?;
+                crate::subscriptions::admin_summaries(std::path::Path::new(&path), &mut list, &app.devices)?;
             }
             Ok(list)
         }).await?
@@ -430,7 +430,7 @@ async fn manage(
             let aliases = crate::subscriptions::group_aliases(&db, scope)?;
             app.accounts.update_group(&token, &aliases, &body.action, body.subscription.as_deref())?;
             let mut users = app.accounts.admin_users(&token)?;
-            crate::subscriptions::admin_summaries(path, &mut users)?;
+            crate::subscriptions::admin_summaries(path, &mut users, &app.devices)?;
             return Ok(json!({"ok":true,"action":body.action,"users":users}));
         }
         if body.action == "group_key" {
@@ -447,7 +447,7 @@ async fn manage(
             let path = std::env::var_os("GARLIC_SUBSCRIPTION_DB").ok_or("subscription registry unavailable")?;
             crate::subscriptions::set_premium(std::path::Path::new(&path), &body.username, quota)?;
             let mut users = app.accounts.admin_users(&token)?;
-            crate::subscriptions::admin_summaries(std::path::Path::new(&path), &mut users)?;
+            crate::subscriptions::admin_summaries(std::path::Path::new(&path), &mut users, &app.devices)?;
             return Ok(json!({"ok":true,"action":"premium","users":users}));
         }
         let mut result = app.accounts.admin_manage(&token, body)?;
@@ -457,9 +457,9 @@ async fn manage(
                 let id = user["user_id"].as_str().ok_or("missing managed account ID")?;
                 let name = user["username"].as_str().ok_or("missing managed account name")?;
                 crate::subscriptions::admin_provision(path, id, name)?;
-                crate::subscriptions::admin_summaries(path, std::slice::from_mut(user))?;
+                crate::subscriptions::admin_summaries(path, std::slice::from_mut(user), &app.devices)?;
             } else if let Some(users) = result["users"].as_array_mut() {
-                crate::subscriptions::admin_summaries(path, users)?;
+                crate::subscriptions::admin_summaries(path, users, &app.devices)?;
             }
         }
         Ok(result)

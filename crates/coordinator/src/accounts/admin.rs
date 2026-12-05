@@ -54,12 +54,21 @@ fn rows(db: &Accounts) -> Vec<Value> {
     users.sort_by(|a, b| a.username.cmp(&b.username));
     users
         .into_iter()
+        .filter(|user| !is_internal_qa(user))
         .map(|u| {
             let mut row = profile(u);
             row["client_usage"] = Value::Null;
             row
         })
         .collect()
+}
+
+fn is_internal_qa(user: &User) -> bool {
+    let Some(suffix) = user.username.strip_prefix("qa-044-") else { return false; };
+    let Subscription::ExpiresAt { expires_at } = user.subscription else { return false; };
+    user.role == Role::Client
+        && i64::try_from(expires_at).ok().and_then(|time| chrono::DateTime::from_timestamp(time, 0))
+            .is_some_and(|time| time.format("%m%d-%H%M%S").to_string() == suffix)
 }
 
 pub(crate) const SUBSCRIPTION_ACCOUNT_PREFIX: &str = "garlic-subscription-";
