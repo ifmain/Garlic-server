@@ -178,15 +178,8 @@ pub async fn blocking<T: Send + 'static>(
         .map_err(Into::into)
 }
 
-pub fn routes() -> Router<Shared> {
-    Router::new()
-        .route("/v1/infinity/streams", post(crate::streams::open))
-        .route(
-            "/v1/infinity/streams/{id}",
-            axum::routing::delete(crate::streams::close),
-        )
-        .route("/v1/exchange/{id}", get(crate::exchanges::upgrade))
-        .route("/v1/infinity/relay", get(crate::worker::upgrade))
+pub fn routes(auth_only: bool) -> Router<Shared> {
+    let control = Router::new()
         .route("/health", get(health))
         .route("/v1/auth/info", get(info))
         .route("/v1/auth/updates/{name}", get(crate::updates::get))
@@ -241,7 +234,22 @@ pub fn routes() -> Router<Shared> {
             "/v1/infra/legacy/accounts",
             get(crate::legacy_panel::worker_directory),
         )
-        .layer(DefaultBodyLimit::max(65_536))
+        .layer(DefaultBodyLimit::max(65_536));
+    if auth_only {
+        return control;
+    }
+    control
+        .merge(
+            Router::new()
+                .route("/v1/infinity/streams", post(crate::streams::open))
+                .route(
+                    "/v1/infinity/streams/{id}",
+                    axum::routing::delete(crate::streams::close),
+                )
+                .route("/v1/exchange/{id}", get(crate::exchanges::upgrade))
+                .route("/v1/infinity/relay", get(crate::worker::upgrade))
+                .layer(DefaultBodyLimit::max(65_536)),
+        )
         .merge(crate::queue::routes())
         .merge(crate::queue::transfers::routes())
 }

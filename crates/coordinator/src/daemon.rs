@@ -35,6 +35,10 @@ pub enum Role {
     Storage,
 }
 pub async fn serve(role: Role) -> Result<(), SessionError> {
+    let auth_only = env::var("GARLIC_AUTH_ONLY").as_deref() == Ok("1");
+    if auth_only && role != Role::Coordinator {
+        return Err("authorization-only mode requires the coordinator role".into());
+    }
     let manifest = env::var_os("GARLIC_PROTOCOL_MODULES").map(PathBuf::from);
     let modules = crate::exchanges::modules::Registry::load(manifest.as_deref())?;
     let account_file = path("GARLIC_AUTH_FILE")?;
@@ -245,7 +249,7 @@ pub async fn serve(role: Role) -> Result<(), SessionError> {
     let tt_slots = Arc::new(tokio::sync::Semaphore::new(1024));
     let tt_fixture = env::var("GARLIC_DEV_MODE").as_deref()==Ok("1") && env::var("GARLIC_DEV_ALLOW_PRIVATE_PROXY_TARGETS").as_deref()==Ok("1");
     let http_reserve_fixture = tt_fixture && listener.local_addr()?.ip().is_loopback();
-    let routes = http::routes()
+    let routes = http::routes(auth_only)
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             http::authority_headers,
@@ -290,7 +294,7 @@ pub async fn serve(role: Role) -> Result<(), SessionError> {
                 let app = tt_app.clone();
                 let slots = tt_slots.clone();
                 async move {
-                    if crate::http_reserve::matches(&request) {
+                    if !auth_only && crate::http_reserve::matches(&request) {
                         Ok(crate::http_reserve::connect(request, app, http_reserve_fixture).await)
                     } else if role == Role::Storage && request.method()==hyper::Method::CONNECT {
                         Ok(crate::trusttunnel::connect(request,crate::trusttunnel::Access::Local(app),slots,tt_fixture).await)
